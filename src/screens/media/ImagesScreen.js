@@ -4,6 +4,7 @@ import {
   Modal,
   Platform,
   StyleSheet,
+  RefreshControl,
   Text,
   TextInput,
   TouchableOpacity,
@@ -136,10 +137,54 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
   const [sceneReady, setSceneReady] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+
+  const exitSelectionMode = useCallback(() => {
+    setIsSelectionMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  const toggleSelection = useCallback((id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+        if (next.size === 0) setIsSelectionMode(false);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleBatchDelete = useCallback(() => {
+    const itemsToDelete = images.filter(item => selectedIds.has(item.id));
+    Alert.alert("Delete", `Delete ${selectedIds.size} photos?`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: async () => {
+          for (const item of itemsToDelete) await moveMediaToRecycleBin(item);
+          exitSelectionMode();
+      }}
+    ]);
+  }, [images, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
+
+  const { loadChildMedia } = useProfile();
+
   const getAuthenticatedImageSource = useCallback(
     (item) => getMediaSource(item, authToken, getImageUri(item)),
     [authToken]
   );
+
+  const onRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadChildMedia(isChildAccount ? selectedChildId : null);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isChildAccount, loadChildMedia, selectedChildId]);
 
   useEffect(() => {
     setSceneReady(false);
@@ -256,11 +301,22 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
               <TouchableOpacity
                 key={getImageTileKey(item, itemIndex, row.id)}
                 activeOpacity={0.9}
-                onPress={() => openViewer(item)}
+                onPress={() => isSelectionMode ? toggleSelection(item.id) : openViewer(item)}
+                onLongPress={() => {
+                  if (!isSelectionMode) {
+                    setIsSelectionMode(true);
+                    setSelectedIds(new Set([item.id]));
+                  }
+                }}
                 style={[
                   isGridView ? styles.pairTile : styles.listTile,
-                  { backgroundColor: theme.card },
-                  isGridView && softShadow,
+                  { 
+                    backgroundColor: theme.card,
+                    borderWidth: selectedIds.has(item.id) ? 3 : 0,
+                    borderColor: theme.primary,
+                    transform: [{ scale: selectedIds.has(item.id) ? 0.92 : 1 }]
+                  },
+                  isGridView && !selectedIds.has(item.id) && softShadow,
                 ]}
               >
                 {isGridView ? (
@@ -268,6 +324,13 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
                     <CachedImage source={getAuthenticatedImageSource(item)} style={styles.tileImage} />
                     <View style={styles.tileShade} />
                     <MediaBadge icon="image-outline" />
+                    {isSelectionMode && (
+                      <View style={styles.selectionOverlay}>
+                        <View style={[styles.checkCircle, selectedIds.has(item.id) && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
+                          {selectedIds.has(item.id) && <Ionicons name="checkmark" size={10} color="#fff" />}
+                        </View>
+                      </View>
+                    )}
                   </>
                 ) : (
                   <View style={styles.listTileContent}>
@@ -349,6 +412,14 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
         maxToRenderPerBatch={5}
         windowSize={7}
         estimatedItemSize={240}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={onRefresh}
+            colors={[theme.primary]}
+            tintColor={theme.primary}
+          />
+        }
         removeClippedSubviews
         renderItem={renderImageSection}
         ListHeaderComponent={

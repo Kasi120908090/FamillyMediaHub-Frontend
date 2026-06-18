@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useMemo } from "react";
 import { StyleSheet, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import CachedImage from "./CachedImage";
-import { getVideoThumbnailUri } from "../../utils/media";
+import { getVideoThumbnailSource } from "../../utils/media";
 import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
 import { formatDuration, MediaBadge } from "./MediaDesign";
+import { useAuth } from "../../hooks/useAuth";
 
 function VideoFallback({ style }) {
   return (
@@ -21,7 +22,12 @@ export default function VideoThumbnail({
   showDuration = false,
   small = false,
 }) {
-  const remoteThumb = thumbnailUri || getVideoThumbnailUri(item);
+  const { authToken } = useAuth();
+  const remoteThumbSource = useMemo(() => {
+    if (thumbnailUri) return { uri: thumbnailUri };
+    return getVideoThumbnailSource(item, authToken);
+  }, [item, thumbnailUri, authToken]);
+
   const [generatedThumb, setGeneratedThumb] = useState(null);
 
   useEffect(() => {
@@ -29,7 +35,7 @@ export default function VideoThumbnail({
 
     setGeneratedThumb(null);
 
-    if (remoteThumb) {
+    if (remoteThumbSource?.uri) {
       return () => {
         isMounted = false;
       };
@@ -44,14 +50,14 @@ export default function VideoThumbnail({
     return () => {
       isMounted = false;
     };
-  }, [item, remoteThumb]);
+  }, [item, remoteThumbSource?.uri]);
 
-  const displayUri = remoteThumb || generatedThumb;
+  const displaySource = remoteThumbSource?.uri ? remoteThumbSource : (generatedThumb ? { uri: generatedThumb } : null);
 
   return (
     <View style={[styles.container, style]}>
-      {displayUri ? (
-        <CachedImage source={{ uri: displayUri }} style={styles.media} resizeMode="cover" />
+      {displaySource ? (
+        <CachedImage source={displaySource} style={styles.media} resizeMode="cover" />
       ) : (
         <VideoFallback />
       )}

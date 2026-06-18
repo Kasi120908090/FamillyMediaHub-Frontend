@@ -14,7 +14,7 @@ import VideoThumbnail from "../../components/media/VideoThumbnail";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
-import { getMediaUri } from "../../utils/media";
+import { getMediaSource, getMediaUri } from "../../utils/media";
 
 const getNormalizedCategory = (item) => {
   if (item?.category === "images" || item?.content_type?.startsWith("image/")) {
@@ -55,7 +55,7 @@ const formatDeletedDate = (dateString) => {
 };
 
 export default function RecycleBinScreen({ navigation, onOpenMenu }) {
-  const { viewerProfile, recycleBinItems = [], canManageMedia, restoreMediaFromRecycleBin } = useProfile();
+  const { viewerProfile, authToken, recycleBinItems = [], canManageMedia, restoreMediaFromRecycleBin } = useProfile();
   const { theme } = useTheme();
 
   const items = useMemo(
@@ -70,11 +70,16 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
     [recycleBinItems]
   );
 
+  const getAuthenticatedSource = useCallback(
+    (item) => getMediaSource(item, authToken),
+    [authToken]
+  );
+
   const renderPreview = useCallback((item) => {
     const category = getNormalizedCategory(item);
 
     if (category === "image") {
-      return <CachedImage source={{ uri: getMediaUri(item) }} style={styles.preview} />;
+      return <CachedImage source={getAuthenticatedSource(item)} style={styles.preview} />;
     }
 
     if (category === "video") {

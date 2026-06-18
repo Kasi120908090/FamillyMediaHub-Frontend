@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import * as FileSystem from "expo-file-system/legacy";
+import { useEffect, useState, useMemo } from "react";
+import * as FileSystem from "expo-file-system";
 
 const CACHE_DIR = `${FileSystem.cacheDirectory || ""}family-media-cache/`;
 const memoryCache = new Map();
@@ -40,13 +40,14 @@ const ensureCacheDir = async () => {
   return true;
 };
 
-export const getCachedMediaUri = async (uri) => {
+export const getCachedMediaUri = async (uri, headers = {}) => {
   if (!isRemoteUri(uri)) {
     return uri || null;
   }
 
-  if (memoryCache.has(uri)) {
-    return memoryCache.get(uri);
+  const cacheKey = `${uri}${Object.keys(headers).length ? JSON.stringify(headers) : ""}`;
+  if (memoryCache.has(cacheKey)) {
+    return memoryCache.get(cacheKey);
   }
 
   if (pendingDownloads.has(uri)) {
@@ -64,12 +65,12 @@ export const getCachedMediaUri = async (uri) => {
     const fileInfo = await FileSystem.getInfoAsync(fileUri);
 
     if (fileInfo.exists) {
-      memoryCache.set(uri, fileUri);
+      memoryCache.set(cacheKey, fileUri);
       return fileUri;
     }
 
-    await FileSystem.downloadAsync(uri, fileUri);
-    memoryCache.set(uri, fileUri);
+    await FileSystem.downloadAsync(uri, fileUri, { headers });
+    memoryCache.set(cacheKey, fileUri);
     return fileUri;
   })()
     .catch(() => uri)
@@ -81,15 +82,19 @@ export const getCachedMediaUri = async (uri) => {
   return downloadPromise;
 };
 
-export default function useCachedMediaUri(uri) {
-  const [cachedUri, setCachedUri] = useState(uri || null);
+export default function useCachedMediaUri(uri, headers) {
+  const [cachedUri, setCachedUri] = useState(null);
+  const headersJson = useMemo(() => JSON.stringify(headers || {}), [headers]);
 
   useEffect(() => {
     let active = true;
 
-    setCachedUri(uri || null);
+    if (!uri) {
+      setCachedUri(null);
+      return;
+    }
 
-    getCachedMediaUri(uri).then((nextUri) => {
+    getCachedMediaUri(uri, headers).then((nextUri) => {
       if (active) {
         setCachedUri(nextUri);
       }
@@ -98,7 +103,7 @@ export default function useCachedMediaUri(uri) {
     return () => {
       active = false;
     };
-  }, [uri]);
+  }, [uri, headersJson]);
 
   return cachedUri;
 }

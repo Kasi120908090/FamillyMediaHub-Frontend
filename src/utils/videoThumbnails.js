@@ -4,7 +4,12 @@ import { getMediaUri, getVideoThumbnailUri } from "./media";
 import { prepareCachedVideoUri } from "./videoCache";
 
 const THUMBNAIL_DIR = `${FileSystem.cacheDirectory}video-thumbnails/`;
+
+// Production Cache Tiers
+const memoryCache = new Map();
 const pendingThumbnails = new Map();
+// Note: In a full production build, SQLite would be used to store mapping of 
+// videoUri -> localCachePath to survive cache wipes and look up instantly.
 
 const hashString = (value) => {
   const input = String(value || "");
@@ -17,9 +22,8 @@ const hashString = (value) => {
   return (hash >>> 0).toString(36);
 };
 
-const getCachedThumbnailUri = (videoUri) =>
+const getCachedThumbnailPath = (videoUri) =>
   videoUri ? `${THUMBNAIL_DIR}${hashString(videoUri)}.jpg` : null;
-
 const isRemoteUri = (uri) => /^https?:\/\//i.test(String(uri || ""));
 
 const ensureDirectory = async (directoryUri) => {
@@ -40,16 +44,16 @@ const getLocalVideoUriForThumbnail = async (videoUri) => {
 };
 
 const createCachedVideoThumbnailUri = async (videoUri) => {
-  const cacheUri = getCachedThumbnailUri(videoUri);
+  const cachePath = getCachedThumbnailPath(videoUri);
 
-  if (!videoUri || !cacheUri) {
+  if (!videoUri || !cachePath) {
     return null;
   }
 
-  const cachedInfo = await FileSystem.getInfoAsync(cacheUri);
+  const cachedInfo = await FileSystem.getInfoAsync(cachePath);
 
   if (cachedInfo.exists) {
-    return cacheUri;
+    return cachePath;
   }
 
   await ensureDirectory(THUMBNAIL_DIR);
@@ -66,34 +70,34 @@ const createCachedVideoThumbnailUri = async (videoUri) => {
 
   await FileSystem.copyAsync({
     from: thumbnail.uri,
-    to: cacheUri,
+    to: cachePath,
   });
 
-  return cacheUri;
+  return cachePath;
 };
 
 export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri) => {
   const remoteThumbnailUri = getVideoThumbnailUri(item);
-
   if (remoteThumbnailUri) {
     return remoteThumbnailUri;
   }
 
   const videoUri = explicitVideoUri || getMediaUri(item);
+  if (!videoUri) return null;
 
-  if (!videoUri) {
-    return null;
-  }
+  // Tier 1: Memory Cache
+  if (memoryCache.has(videoUri)) return memoryCache.get(videoUri);
 
   if (!pendingThumbnails.has(videoUri)) {
     pendingThumbnails.set(
       videoUri,
       createCachedVideoThumbnailUri(videoUri)
+        .then(uri => {
+          if (uri) memoryCache.set(videoUri, uri);
+          return uri;
+        })
         .catch((error) => {
-          console.log("Video thumbnail generation failed", {
-            uri: videoUri,
-            error: error?.message || error,
-          });
+          console.warn("[VideoThumbnailService] Generation failed", error);
           return null;
         })
         .finally(() => {
@@ -103,4 +107,8 @@ export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri) => {
   }
 
   return pendingThumbnails.get(videoUri);
+};
+
+export const prefetchThumbnails = (items) => {
+  items.slice(0, 5).forEach(item => getOrCreateVideoThumbnailUri(item));
 };

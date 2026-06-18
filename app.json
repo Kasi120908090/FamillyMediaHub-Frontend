@@ -6,7 +6,7 @@
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
-    "newArchEnabled": true,
+    "newArchEnabled": false,
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
@@ -16,6 +16,10 @@
       "supportsTablet": true,
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Family Media Hub scans your photos and videos for LAN backup.",
+        "NSPhotoLibraryAddUsageDescription": "Family Media Hub may save restored media or generated thumbnails to your photo library.",
+        "NSDocumentsFolderUsageDescription": "Family Media Hub needs document access to upload and sync files from your device.",
+        "LSSupportsOpeningDocumentsInPlace": true,
+        "UIFileSharingEnabled": true,
         "UIBackgroundModes": [
           "fetch",
           "processing"
@@ -45,14 +49,14 @@
     },
     "plugins": [
       "@react-native-community/datetimepicker",
-      "expo-video",
       [
         "expo-media-library",
         {
           "photosPermission": "Family Media Hub needs access to photos and videos for LAN backup.",
           "savePhotosPermission": "Family Media Hub may save restored media to your library."
         }
-      ]
+      ],
+      "expo-audio"
     ]
   }
 }

@@ -7,13 +7,22 @@ import {
   Platform,
   StyleSheet,
   Text,
+  RefreshControl,
+  Share as RNShare,
   TextInput,
   TouchableOpacity,
   View,
   Modal,
   useWindowDimensions,
+  StatusBar,
 } from "react-native";
+
 import { FlashList } from "@shopify/flash-list";
+
+// react-native-reanimated is not installed in this project.
+// Replace reanimated usage with plain React Native components.
+const Animated = { View: View };
+
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect } from "@react-navigation/native";
@@ -41,7 +50,8 @@ import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
-import { getMediaSource, getMediaUri } from "../../utils/media";
+import { getMediaSource, getMediaUri, prefetchMedia } from "../../utils/media";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
 
 const GRID_COLUMNS = 3;
@@ -164,8 +174,18 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
     loadChildMedia,
     moveMediaToRecycleBin,
   } = useProfile();
+  const insets = useSafeAreaInsets();
   const renderCounter = useRef(0);
   renderCounter.current += 1;
+
+  const onItemsChanged = useCallback(({ viewableItems }) => {
+    if (viewableItems.length > 0) {
+      const lastItem = viewableItems[viewableItems.length - 1];
+      const prefetchIndex = lastItem.index + 1;
+      const itemsToPrefetch = filteredMediaItems.slice(prefetchIndex, prefetchIndex + 10);
+      prefetchMedia(itemsToPrefetch, authToken);
+    }
+  }, [filteredMediaItems, authToken]);
 
   useEffect(() => {
     console.log("[Perf] GalleryScreen mount", {
@@ -190,6 +210,99 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
   const [isMediaLoading, setIsMediaLoading] = useState(false);
   const [mediaLoadError, setMediaLoadError] = useState("");
   const [sceneReady, setSceneReady] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  const exitSelectionMode = useCallback(() => {
+    setIsSelectionMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  const enterSelectionMode = useCallback((id) => {
+    setIsSelectionMode(true);
+    setSelectedIds(new Set([id]));
+  }, []);
+
+  const toggleSelection = useCallback((id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+        if (next.size === 0) setIsSelectionMode(false);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const selectAll = useCallback(() => {
+    const allIds = filteredMediaItems.map(item => getMediaItemIdentity(item));
+    setSelectedIds(new Set(allIds));
+  }, [filteredMediaItems]);
+
+  const handleBatchDelete = useCallback(() => {
+    const itemsToDelete = filteredMediaItems.filter(item => 
+      selectedIds.has(getMediaItemIdentity(item))
+    );
+    
+    Alert.alert(
+      "Delete Multiple",
+      `Move ${selectedIds.size} items to Recycle Bin?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { 
+          text: "Delete", 
+          style: "destructive", 
+          onPress: async () => {
+            for (const item of itemsToDelete) {
+              await moveMediaToRecycleBin(item);
+            }
+            exitSelectionMode();
+          } 
+        }
+      ]
+    );
+  }, [filteredMediaItems, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
+
+  const handleBatchShare = useCallback(async () => {
+    const itemsToShare = filteredMediaItems.filter(item => 
+      selectedIds.has(getMediaItemIdentity(item))
+    );
+    const uris = itemsToShare.map(item => getMediaUri(item)).filter(Boolean);
+
+    try {
+      await RNShare.share({
+        message: `Sharing ${uris.length} files from Family Media Hub`,
+        url: Platform.OS === 'ios' ? uris[0] : uris.join('\n'),
+      });
+    } catch (error) {
+      Alert.alert("Error", "Could not share items.");
+    }
+  }, [filteredMediaItems, selectedIds]);
+
+  const onRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadChildMedia(isChildAccount ? selectedChildId : null);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isChildAccount, loadChildMedia, selectedChildId]);
+
+  const loadMoreMedia = useCallback(async () => {
+    if (isLoadingMore) return;
+    // Implementation for paginated backend:
+    // setIsLoadingMore(true);
+    // await loadChildMedia(..., page + 1);
+    // setIsLoadingMore(false);
+    
+    // Mocking a delay for UI demonstration
+    setIsLoadingMore(true);
+    setTimeout(() => setIsLoadingMore(false), 1500);
+  }, [isLoadingMore]);
 
   useEffect(() => {
     setSceneReady(false);
@@ -447,11 +560,25 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
             const category = getNormalizedCategory(mediaItem);
             const isFile = category === "files";
             const fileName = mediaItem.original_file_name || mediaItem.stored_file_name || "Document";
+            const itemId = getMediaItemIdentity(mediaItem);
+            const isSelected = selectedIds.has(itemId);
 
             return (
               <TouchableOpacity
                 key={getMediaItemKey(mediaItem, imageIndex ?? index, item.key)}
                 activeOpacity={0.88}
+                onPress={() => {
+                  if (isSelectionMode) {
+                    toggleSelection(itemId);
+                  } else {
+                    handleMediaPress(mediaItem, imageIndex);
+                  }
+                }}
+                onLongPress={() => {
+                  if (!isSelectionMode) {
+                    enterSelectionMode(itemId, true);
+                  }
+                }}
                 style={[
                   isFile ? styles.fileCard : styles.mediaTile,
                   {
@@ -459,9 +586,11 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
                     height: mediaTileSize,
                     marginRight: isLastItem ? 0 : GRID_GAP,
                     backgroundColor: theme.card,
+                    borderWidth: isSelected ? 3 : 0,
+                    borderColor: theme.primary,
+                    transform: [{ scale: isSelected ? 0.94 : 1 }]
                   },
                 ]}
-                onPress={() => handleMediaPress(mediaItem, imageIndex)}
               >
                 {isFile ? (
                   <>
@@ -489,11 +618,20 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
                       <CachedImage source={getAuthenticatedMediaSource(mediaItem)} style={styles.mediaPreview} />
                     )}
                     {category === "videos" && (
-                      <VideoThumbnail item={mediaItem} style={styles.mediaPreview} small showDuration />
+                      <View style={styles.mediaPreview}>
+                        <VideoThumbnail item={mediaItem} style={styles.mediaPreview} small showDuration />
+                      </View>
                     )}
                     {category === "images" ? (
                       <MediaBadge icon="image-outline" />
                     ) : null}
+                    {isSelectionMode && (
+                      <View style={styles.selectionOverlay}>
+                        <View style={[styles.checkCircle, isSelected && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
+                          {isSelected && <Ionicons name="checkmark" size={12} color="#fff" />}
+                        </View>
+                      </View>
+                    )}
                   </View>
                 )}
               </TouchableOpacity>
@@ -502,7 +640,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         </View>
       );
     },
-    [getAuthenticatedMediaSource, handleMediaPress, mediaTileSize, theme]
+    [getAuthenticatedMediaSource, handleMediaPress, mediaTileSize, theme, isSelectionMode, selectedIds, toggleSelection, enterSelectionMode]
   );
 
   const getGalleryListKey = useCallback((item) => item.key, []);
@@ -598,15 +736,30 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
-      <AppHeader
-        title="Family Media Hub"
-        onOpenMenu={onOpenMenu}
-        rightContent={
-          <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
-            <ThemedAvatar uri={viewerProfile.image} name={viewerProfile.name} style={styles.avatar} />
+      <StatusBar barStyle={theme.dark ? "light-content" : "dark-content"} />
+      {isSelectionMode ? (
+        <View style={[styles.selectionHeader, { backgroundColor: theme.card, paddingTop: insets.top }]}>
+          <TouchableOpacity onPress={exitSelectionMode} style={styles.headerIcon}>
+            <Ionicons name="close" size={24} color={theme.text} />
           </TouchableOpacity>
-        }
-      />
+          <Text style={[styles.selectionCountText, { color: theme.text }]}>
+            {selectedIds.size} Selected
+          </Text>
+          <TouchableOpacity onPress={selectAll} style={styles.headerIcon}>
+            <Ionicons name="checkmark-done" size={22} color={theme.primary} />
+          </TouchableOpacity>
+        </View>
+      ) : (
+        <AppHeader
+          title="Family Media Hub"
+          onOpenMenu={onOpenMenu}
+          rightContent={
+            <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
+              <ThemedAvatar uri={viewerProfile.image} name={viewerProfile.name} style={styles.avatar} />
+            </TouchableOpacity>
+          }
+        />
+      )}
 
       <FlashList
         data={galleryListItems}
@@ -617,7 +770,19 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         maxToRenderPerBatch={5}
         windowSize={7}
         estimatedItemSize={180}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={onRefresh}
+            colors={[theme.primary]}
+            tintColor={theme.primary}
+          />
+        }
         removeClippedSubviews
+        onViewableItemsChanged={onItemsChanged}
+        onEndReached={loadMoreMedia}
+        onEndReachedThreshold={0.5}
+        ListFooterComponent={isLoadingMore ? <ActivityIndicator style={{ margin: 20 }} color={theme.primary} /> : null}
         ListHeaderComponent={
           <>
             <SearchFilterBar
@@ -709,6 +874,18 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         getImageTitle={(item) => item?.original_file_name || item?.stored_file_name || "Image"}
       />
 
+      {isSelectionMode && (
+        <View style={[styles.selectionActionBar, softShadow]}>
+          <TouchableOpacity style={styles.actionItem} onPress={handleBatchShare}>
+            <Ionicons name="share-social-outline" size={22} color="#fff" />
+            <Text style={styles.actionText}>Share</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.actionItem} onPress={handleBatchDelete}>
+            <Ionicons name="trash-outline" size={22} color="#FCA5A5" />
+            <Text style={[styles.actionText, { color: "#FCA5A5" }]}>Delete</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       <Modal visible={filterVisible} transparent animationType="fade" onRequestClose={() => setFilterVisible(false)}>
         <View style={styles.filterOverlay}>
@@ -1145,5 +1322,62 @@ const styles = StyleSheet.create({
   },
   applyButtonText: {
     fontWeight: "800",
+  },
+  selectionHeader: {
+    minHeight: moderateScale(56),
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: spacing.md,
+  },
+  selectionCountText: {
+    fontSize: typography.label,
+    fontWeight: "900",
+  },
+  headerIcon: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectionOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255,255,255,0.15)",
+    padding: 6,
+  },
+  checkCircle: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 2,
+    borderColor: "#fff",
+    backgroundColor: "rgba(0,0,0,0.2)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectionActionBar: {
+    position: "absolute",
+    bottom: 30,
+    left: spacing.lg,
+    right: spacing.lg,
+    height: moderateScale(64),
+    borderRadius: moderateScale(32),
+    backgroundColor: "#111827",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-around",
+    paddingHorizontal: spacing.lg,
+    zIndex: 100,
+  },
+  actionItem: {
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 20,
+  },
+  actionText: {
+    color: "#fff",
+    fontSize: 10,
+    fontWeight: "800",
+    textTransform: "uppercase",
   },
 });

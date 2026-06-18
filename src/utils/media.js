@@ -1,4 +1,5 @@
 import { resolveMediaUri } from "../services/api";
+import { Image } from "expo-image";
 
 const firstValue = (...values) => values.find((value) => Boolean(value));
 
@@ -31,6 +32,16 @@ export const getMediaSource = (item, token, uriOverride) => {
     };
   }
   return source;
+};
+
+export const prefetchMedia = (items, token) => {
+  const uris = items
+    .map(item => {
+      const src = getMediaSource(item, token);
+      return src?.uri;
+    })
+    .filter(Boolean);
+  Image.prefetch(uris);
 };
 
 const getContentType = (uri) => {
@@ -107,4 +118,17 @@ export const getVideoThumbnailUri = (item) => {
   );
 
   return thumbnailPath ? resolveMediaUri(thumbnailPath) : null;
+};
+
+export const getVideoThumbnailSource = (item, token) => {
+  const uri = getVideoThumbnailUri(item);
+  if (!uri) {
+    return null;
+  }
+
+  const source = { uri };
+  if (token && mediaRequiresAuth(item)) {
+    source.headers = { Authorization: `Bearer ${token}` };
+  }
+  return source;
 };

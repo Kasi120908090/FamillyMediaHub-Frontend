@@ -8,6 +8,7 @@ import {
   TouchableOpacity,
   View,
   Alert,
+  Linking,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
@@ -114,6 +115,9 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       file: { count: 0, bytes: 0 },
     };
 
+    let totalQueueBytes = 0;
+    let uploadedQueueBytes = 0;
+
     for (const item of items) {
       const kind = getFileKind(item);
       const size = Number(item.file_size || 0);
@@ -121,6 +125,9 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
 
       queuedStats[kind].count += 1;
       queuedStats[kind].bytes += size;
+
+      totalQueueBytes += size;
+      uploadedQueueBytes += Math.min(Number(item.bytes_received || 0), size);
 
       if (status === "COMPLETE") {
         queueStats.complete += 1;
@@ -135,28 +142,27 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       }
     }
 
-    const makeTypeStats = (kind) => {
-      const scanned = scannedStats[kind];
-      const queued = queuedStats[kind];
-      const uploaded = uploadedStats[kind];
-      const totalCount = Math.max(scanned.deviceCount || 0, scanned.count, queued.count, uploaded.count);
-      const totalBytes = Math.max(scanned.bytes, queued.bytes, uploaded.bytes);
-
-      return {
-        uploadedCount: uploaded.count || (totalCount && !queued.count ? totalCount : 0),
-        totalCount,
-        bytes: totalBytes,
-      };
-    };
-
     return {
-      photo: makeTypeStats("photo"),
-      video: makeTypeStats("video"),
-      file: makeTypeStats("file"),
+      photo: {
+        uploadedCount: scannedStats.photo.count + uploadedStats.photo.count,
+        totalCount: scannedStats.photo.count + queuedStats.photo.count,
+        bytes: scannedStats.photo.bytes + queuedStats.photo.bytes,
+      },
+      video: {
+        uploadedCount: scannedStats.video.count + uploadedStats.video.count,
+        totalCount: scannedStats.video.count + queuedStats.video.count,
+        bytes: scannedStats.video.bytes + queuedStats.video.bytes,
+      },
+      file: {
+        uploadedCount: scannedStats.file.count + uploadedStats.file.count,
+        totalCount: scannedStats.file.count + queuedStats.file.count,
+        bytes: scannedStats.file.bytes + queuedStats.file.bytes,
+      },
       queue: queueStats,
       totalCount: items.length,
+      percent: totalQueueBytes ? Math.min(100, Math.round((uploadedQueueBytes / totalQueueBytes) * 100)) : 0,
     };
-  }, [snapshot.items, snapshot.meta]);
+  }, [snapshot]);
 
   const loadState = useCallback(async () => {
     const [nextSettings, nextSnapshot] = await Promise.all([
@@ -244,43 +250,78 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
   };
 
   const scanNow = async () => {
-    if (isScanning || !deviceId) {
+    if (isScanning) return;
+
+    if (!deviceId || deviceId === null) {
+      Alert.alert(
+        "Device Registration Required",
+        "This device must be linked to your family account to start a backup.",
+        [
+          { text: "Go to Profile", onPress: () => navigation.navigate("Profile") },
+          { text: "Cancel", style: "cancel" },
+        ]
+      );
       return;
     }
 
     if (!isAutoSyncEnabled) {
-      setScanMessage("Auto sync is off. Turn it on to scan and upload media.");
-      setTimeout(() => setScanMessage(""), 5000);
+      Alert.alert(
+        "Auto Sync Disabled",
+        "You need to enable Auto Sync before you can scan and backup media.",
+        [
+          { text: "Enable Now", onPress: () => toggleAutoSync(true) },
+          { text: "Cancel", style: "cancel" },
+        ]
+      );
       return;
     }
 
     if (!authToken) {
-      setScanMessage("Please login again before starting backup.");
-      setTimeout(() => setScanMessage(""), 5000);
+      Alert.alert(
+        "Session Required",
+        "Please log in again to verify your identity before starting a backup.",
+        [{ text: "OK", onPress: () => navigation.navigate("Welcome") }]
+      );
       return;
     }
 
-    setScanMessage("");
     setIsScanning(true);
+    setScanMessage("Preparing sync...");
 
     try {
-      const permStatus = await backupAutoSyncService.getPermissionStatus();
+      // Check and request gallery permission professionally
+      const currentStatus = await backupAutoSyncService.getPermissionStatus();
+      let permission = currentStatus;
 
-      if (!permStatus.granted) {
-        const reqResult = await backupAutoSyncService.requestPermission();
-
-        if (!reqResult.granted) {
-          setScanMessage(
-            reqResult.permanent
-              ? "Permission permanently denied. Enable in Settings > Apps > Family Media Hub > Permissions > Photos"
-              : "Permission denied. Please allow access to photos and videos."
-          );
-          setIsScanning(false);
-          return;
-        }
+      if (!currentStatus.granted && currentStatus.accessPrivileges !== "limited") {
+        setScanMessage("Checking photo access...");
+        permission = await backupAutoSyncService.requestPermission();
       }
 
-      setScanMessage("Scanning media...");
+      const hasAccess = permission.granted || permission.accessPrivileges === "limited";
+
+      if (!hasAccess) {
+        setIsScanning(false);
+        Alert.alert(
+          "Gallery Access Required",
+          "To back up your media, Family Media Hub needs permission to access your photo library. You can manage this in Settings.",
+          [
+            { text: "Not Now", style: "cancel" },
+            { text: "Open Settings", onPress: () => Linking.openSettings() },
+          ]
+        );
+        setScanMessage("Scan failed: Photo permission denied.");
+        return;
+      }
+
+      setScanMessage(
+        permission.accessPrivileges === "limited"
+          ? "Syncing selected photos..."
+          : "Scanning media library..."
+      );
+
+      // Refresh local state to show activity
+      await loadState().catch(() => {});
 
       const scanResult = await backupAutoSyncService.scanMediaNow({
         deviceId,
@@ -288,7 +329,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         settings,
       });
 
-      if (scanResult.error) {
+      if (!scanResult || scanResult.error) {
         setScanMessage(`Scan failed: ${scanResult.error}`);
         await loadState();
         return;
@@ -473,6 +514,14 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
               <Text style={styles.statusSub} numberOfLines={1}>
                 {statusDetail}
               </Text>
+              {isAutoSyncEnabled && backupStats.totalCount > 0 && (
+                <View style={styles.progressSection}>
+                  <View style={styles.progressTrack}>
+                    <View style={[styles.progressFill, { width: `${backupStats.percent}%` }]} />
+                  </View>
+                  <Text style={styles.progressPercentText}>{backupStats.percent}%</Text>
+                </View>
+              )}
             </View>
           </View>
 
@@ -492,9 +541,13 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         )}
 
         <TouchableOpacity
-          style={[styles.scanNowButton, (isScanning || !isAutoSyncEnabled) && styles.scanNowButtonDisabled]}
+          style={[
+            styles.scanNowButton,
+            (isScanning) && styles.scanNowButtonDisabled,
+            (!isAutoSyncEnabled && !isScanning) && { backgroundColor: "#9CA3AF" },
+          ]}
           onPress={scanNow}
-          disabled={isScanning || !deviceId || !isAutoSyncEnabled}
+          disabled={isScanning}
         >
           <Ionicons name={isScanning ? "sync" : "search"} size={16} color="#FFFFFF" />
           <Text style={styles.scanNowButtonText}>
@@ -881,5 +934,29 @@ const styles = StyleSheet.create({
     fontSize: typography.caption,
     fontWeight: "600",
     textDecorationLine: "underline",
+  },
+  progressSection: {
+    marginTop: spacing.sm,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  progressTrack: {
+    flex: 1,
+    height: moderateScale(6),
+    borderRadius: 999,
+    backgroundColor: "#E5E7EB",
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: "100%",
+    borderRadius: 999,
+    backgroundColor: "#5B3FFF",
+  },
+  progressPercentText: {
+    color: "#5B3FFF",
+    fontSize: typography.caption,
+    fontWeight: "800",
+    minWidth: moderateScale(30),
   },
 });

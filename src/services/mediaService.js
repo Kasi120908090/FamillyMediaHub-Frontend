@@ -1,11 +1,14 @@
-import * as FileSystem from "expo-file-system/legacy";
+import * as FileSystem from "expo-file-system";
 import { ENDPOINTS } from "../config/endpoints";
 import { apiRequest } from "./api";
 import { getCurrentBackendBaseUrl } from "./backendDiscoveryService";
+import { VideoUploadService } from "./video/VideoUploadService";
 import { Sha256, base64ToBytes, sha256Bytes } from "../utils/sha256";
+import { normalizeUploadFile } from "../utils/fileUtils";
 
 const LARGE_VIDEO_LIMIT = 200 * 1024 * 1024;
 const VIDEO_CHUNK_SIZE = 16 * 1024 * 1024;
+const CHUNKS_CONCURRENCY = 3;
 const MEDIA_LIST_CACHE_TTL = 60 * 1000;
 const mediaListCache = new Map();
 const pendingMediaLists = new Map();
@@ -64,6 +67,23 @@ const isLargeVideoUpload = (payload) =>
 
 const getUploadId = (response) =>
   response?.upload_id || response?.uploadId || response?.id || null;
+
+const prepareUploadPayload = async (payload) => {
+  if (!payload || !payload.file || !payload.file.uri) {
+    throw new Error("Upload payload is missing a valid file.");
+  }
+
+  const normalizedFile = await normalizeUploadFile(payload.file);
+
+  if (!normalizedFile || !normalizedFile.uri) {
+    throw new Error("Unable to normalize file URI for upload.");
+  }
+
+  return {
+    ...payload,
+    file: normalizedFile,
+  };
+};
 
 const getCompletedMedia = (response) =>
   response?.media || response?.item || response?.data || response;
@@ -135,6 +155,9 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
   options.onUploadStart?.({ uploadId, mode: "chunked", totalChunks });
 
   const fullHash = new Sha256();
+  const uploadPool = new Set();
+  let uploadedBytes = 0;
+  let completedChunks = 0;
 
   for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
     if (options.signal?.aborted) {
@@ -169,27 +192,41 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
       type: "application/octet-stream",
     });
 
-    try {
-      await apiRequest(ENDPOINTS.media.uploadChunk(uploadId), {
-        method: "PUT",
-        token,
-        body: formData,
-        signal: options.signal,
-      });
-    } finally {
-      FileSystem.deleteAsync(chunkFileUri, { idempotent: true }).catch(() => {});
-    }
+    const uploadTask = (async () => {
+      try {
+        await apiRequest(ENDPOINTS.media.uploadChunk(uploadId), {
+          method: "PUT",
+          token,
+          body: formData,
+          signal: options.signal,
+        });
 
-    options.onProgress?.({
-      mode: "chunked",
-      uploadId,
-      progress: (chunkIndex + 1) / totalChunks,
-      uploadedChunks: chunkIndex + 1,
-      totalChunks,
-      uploadedBytes: Math.min(fileSize, position + length),
-      totalBytes: fileSize,
-    });
+        uploadedBytes += length;
+        completedChunks += 1;
+
+        options.onProgress?.({
+          mode: "chunked",
+          uploadId,
+          progress: uploadedBytes / fileSize,
+          uploadedChunks: completedChunks,
+          totalChunks,
+          uploadedBytes,
+          totalBytes: fileSize,
+        });
+      } finally {
+        FileSystem.deleteAsync(chunkFileUri, { idempotent: true }).catch(() => {});
+      }
+    })();
+
+    uploadPool.add(uploadTask);
+    uploadTask.finally(() => uploadPool.delete(uploadTask));
+
+    if (uploadPool.size >= CHUNKS_CONCURRENCY) {
+      await Promise.race(uploadPool);
+    }
   }
+
+  await Promise.all(uploadPool);
 
   const completed = await apiRequest(ENDPOINTS.media.completeUpload(uploadId), {
     method: "POST",
@@ -246,83 +283,10 @@ export const mediaService = {
       }
     ),
 
-  uploadMedia: (payload, token, options = {}) => {
-    if (isLargeVideoUpload(payload)) {
-      return uploadChunkedVideo(payload, token, options);
-    }
-
-    console.log("[UploadService] Standard upload request:", {
-      name: payload.file.name,
-      uri: payload.file.uri,
-      size: payload.file.size,
-    });
-
-    const formData = new FormData();
-
-    if (payload.upload_id) {
-      formData.append("upload_id", String(payload.upload_id));
-    }
-
-    if (payload.child_id !== undefined && payload.child_id !== null) {
-      formData.append("child_id", String(payload.child_id));
-    }
-
-    if (payload.device_id !== undefined && payload.device_id !== null) {
-      formData.append("device_id", String(payload.device_id));
-    }
-
-    formData.append("category", payload.category);
-
-    if (payload.subfolder) {
-      formData.append("subfolder", payload.subfolder);
-    }
-
-    if (typeof payload.latitude === "number") {
-      formData.append("latitude", String(payload.latitude));
-    }
-
-    if (typeof payload.longitude === "number") {
-      formData.append("longitude", String(payload.longitude));
-    }
-
-    if (typeof payload.location_accuracy === "number") {
-      formData.append("location_accuracy", String(payload.location_accuracy));
-    }
-
-    if (payload.location_source) {
-      formData.append("location_source", payload.location_source);
-    }
-
-    formData.append("file", {
-      uri: payload.file.uri,
-      name: payload.file.name,
-      type: payload.file.type,
-    });
-
-    if (payload.file.duration) {
-      formData.append("duration", String(payload.file.duration));
-    }
-
-    if (formData._parts) {
-      console.log("[UploadService] FormData contents:", formData._parts);
-    }
-
-    return apiRequest(ENDPOINTS.media.upload, {
-      method: "POST",
-      token,
-      body: formData,
-      signal: options.signal,
-    }).then((response) => {
-      console.log("[UploadService] Standard upload response:", response);
-      clearMediaListCache();
-      options.onProgress?.({
-        mode: "standard",
-        progress: 1,
-        uploadedBytes: payload.file.size || 0,
-        totalBytes: payload.file.size || 0,
-      });
-      return response;
-    });
+  uploadMedia: async (payload, token, options = {}) => {
+    const response = await VideoUploadService.uploadMedia(payload, token, options);
+    clearMediaListCache();
+    return response;
   },
 
   cancelUpload: (uploadId, token, options = {}) =>
@@ -341,7 +305,7 @@ export const mediaService = {
       token,
     }),
 
-  shouldUseChunkedUpload: isLargeVideoUpload,
+  shouldUseChunkedUpload: VideoUploadService.shouldUseChunkedUpload,
   LARGE_VIDEO_LIMIT,
   VIDEO_CHUNK_SIZE,
 };

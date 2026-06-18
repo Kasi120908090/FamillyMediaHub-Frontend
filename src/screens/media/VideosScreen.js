@@ -2,19 +2,23 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert,
   InteractionManager,
+  ActivityIndicator,
   Modal,
   Platform,
   StyleSheet,
+  RefreshControl,
   Text,
   TouchableOpacity,
   View,
 } from "react-native";
 import { FlashList } from "@shopify/flash-list";
 import DateTimePicker from "@react-native-community/datetimepicker";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
+import { Share as RNShare } from "react-native";
 import {
   FadeInView,
   SearchFilterBar,
@@ -27,6 +31,7 @@ import { useTheme } from "../../context/ThemeContext";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
 
 const getVideoItemKey = (item, index) => {
+  if (!item) return `video-null-${index}`;
   const stablePart =
     item?.id ??
     item?.file_path ??
@@ -102,9 +107,12 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
     mediaItems = [],
     selectedChildId,
     isChildAccount,
+    loadChildMedia,
+    moveMediaToRecycleBin,
   } = useProfile();
 
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const [searchQuery, setSearchQuery] = useState("");
   const [filterVisible, setFilterVisible] = useState(false);
   const [datePickerTarget, setDatePickerTarget] = useState(null);
@@ -113,6 +121,68 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
   const [isGridView, setIsGridView] = useState(true);
   const [isDateReversed, setIsDateReversed] = useState(false);
   const [sceneReady, setSceneReady] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(new Set());
+
+  const exitSelectionMode = useCallback(() => {
+    setIsSelectionMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  const toggleSelection = useCallback((id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+        if (next.size === 0) setIsSelectionMode(false);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleBatchDelete = useCallback(() => {
+    const itemsToDelete = videos.filter(item => selectedIds.has(String(item.id)));
+    Alert.alert("Delete Videos", `Move ${selectedIds.size} videos to Recycle Bin?`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: async () => {
+          for (const item of itemsToDelete) await moveMediaToRecycleBin(item);
+          exitSelectionMode();
+      }}
+    ]);
+  }, [videos, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
+
+  const handleBatchShare = useCallback(async () => {
+    const itemsToShare = videos.filter(item => selectedIds.has(String(item.id)));
+    const uris = itemsToShare.map(item => item.file_path).filter(Boolean);
+    try {
+      await RNShare.share({
+        message: `Sharing ${uris.length} videos from Family Media Hub`,
+        url: Platform.OS === 'ios' ? uris[0] : uris.join('\n'),
+      });
+    } catch (error) {
+      Alert.alert("Error", "Could not share items.");
+    }
+  }, [videos, selectedIds]);
+
+  const loadMoreVideos = useCallback(async () => {
+    if (isLoadingMore) return;
+    setIsLoadingMore(true);
+    // paginate here
+    setTimeout(() => setIsLoadingMore(false), 1500);
+  }, [isLoadingMore]);
+
+  const onRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadChildMedia(isChildAccount ? selectedChildId : null);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isChildAccount, loadChildMedia, selectedChildId]);
 
   useEffect(() => {
     const task = InteractionManager.runAfterInteractions(() => {
@@ -230,6 +300,9 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
 
   const renderVideoCard = useCallback(
     (item, index, sectionTitle) => {
+      const itemId = String(item.id);
+      const isSelected = selectedIds.has(itemId);
+
       if (isGridView) {
         return (
           <TouchableOpacity
@@ -237,13 +310,30 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
           style={[
             styles.gridCard,
             (index + 1) % 3 !== 0 && styles.gridCardGap,
-            { backgroundColor: theme.card },
+            { 
+              backgroundColor: theme.card,
+              borderWidth: isSelected ? 3 : 0,
+              borderColor: theme.primary,
+              transform: [{ scale: isSelected ? 0.94 : 1 }]
+            },
           ]}
-          onPress={() => openVideo(item)}
-          activeOpacity={0.88}
+          onPress={() => isSelectionMode ? toggleSelection(itemId) : openVideo(item)}
+          onLongPress={() => {
+            if (!isSelectionMode) {
+              setIsSelectionMode(true);
+              setSelectedIds(new Set([itemId]));
+            }
+          }}
         >
           <View style={styles.gridPreviewWrap}>
             <VideoThumbnail item={item} style={styles.gridPreview} small showDuration />
+            {isSelectionMode && (
+              <View style={styles.selectionOverlay}>
+                <View style={[styles.checkCircle, isSelected && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
+                  {isSelected && <Ionicons name="checkmark" size={10} color="#fff" />}
+                </View>
+              </View>
+            )}
           </View>
           <Text style={[styles.gridTitle, { color: theme.text }]} numberOfLines={1}>
             {getFriendlyTitle(item, "Video")}
@@ -258,12 +348,30 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
     return (
       <TouchableOpacity
         key={getVideoItemKey(item, index)}
-        style={[styles.videoCard, softShadow, { backgroundColor: theme.card }]}
-        onPress={() => openVideo(item)}
-        activeOpacity={0.88}
+        style={[
+          styles.videoCard, 
+          softShadow, 
+          { 
+            backgroundColor: theme.card,
+            borderWidth: isSelected ? 2 : 0,
+            borderColor: theme.primary,
+          }
+        ]}
+        onPress={() => isSelectionMode ? toggleSelection(itemId) : openVideo(item)}
+        onLongPress={() => {
+          if (!isSelectionMode) {
+            setIsSelectionMode(true);
+            setSelectedIds(new Set([itemId]));
+          }
+        }}
       >
         <View style={styles.videoPreviewWrap}>
           <VideoThumbnail item={item} style={styles.videoPreview} showDuration />
+          {isSelectionMode && (
+            <View style={styles.selectionOverlay}>
+              <View style={[styles.checkCircle, isSelected && { backgroundColor: theme.primary, borderColor: theme.primary }]} />
+            </View>
+          )}
         </View>
         <View style={styles.videoText}>
           <Text style={[styles.videoTitle, { color: theme.text }]} numberOfLines={1}>
@@ -276,7 +384,7 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
       </TouchableOpacity>
     );
   }, [isGridView, openVideo, theme]);
-
+  
   const renderVideoSection = useCallback(
     ({ item: section, index }) => (
     <FadeInView style={styles.section} delay={Math.min(index * 30, 150)}>
@@ -308,15 +416,27 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
-      <AppHeader
-        title="Videos"
-        onOpenMenu={onOpenMenu}
-        rightContent={
-          <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
-            <ThemedAvatar uri={viewerProfile?.image} name={viewerProfile?.name} style={styles.avatar} />
+      {isSelectionMode ? (
+        <View style={[styles.selectionHeader, { backgroundColor: theme.card, paddingTop: insets.top }]}>
+          <TouchableOpacity onPress={exitSelectionMode} style={styles.headerIcon}>
+            <Ionicons name="close" size={24} color={theme.text} />
           </TouchableOpacity>
-        }
-      />
+          <Text style={[styles.selectionCountText, { color: theme.text }]}>
+            {selectedIds.size} Selected
+          </Text>
+          <View style={{ width: 44 }} />
+        </View>
+      ) : (
+        <AppHeader
+          title="Videos"
+          onOpenMenu={onOpenMenu}
+          rightContent={
+            <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
+              <ThemedAvatar uri={viewerProfile?.image} name={viewerProfile?.name} style={styles.avatar} />
+            </TouchableOpacity>
+          }
+        />
+      )}
 
       <SearchFilterBar
         value={searchQuery}
@@ -335,7 +455,18 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
         maxToRenderPerBatch={6}
         windowSize={7}
         estimatedItemSize={260}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={onRefresh}
+            colors={[theme.primary]}
+            tintColor={theme.primary}
+          />
+        }
         removeClippedSubviews
+        onEndReached={loadMoreVideos}
+        onEndReachedThreshold={0.5}
+        ListFooterComponent={isLoadingMore ? <ActivityIndicator style={{ margin: 20 }} color={theme.primary} /> : null}
         renderItem={renderVideoSection}
         ListEmptyComponent={
           !sceneReady ? null :
@@ -347,6 +478,19 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
           </View>
         }
       />
+
+      {isSelectionMode && (
+        <View style={[styles.selectionActionBar, softShadow]}>
+          <TouchableOpacity style={styles.actionItem} onPress={handleBatchShare}>
+            <Ionicons name="share-social-outline" size={22} color="#fff" />
+            <Text style={styles.actionText}>Share</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.actionItem} onPress={handleBatchDelete}>
+            <Ionicons name="trash-outline" size={22} color="#FCA5A5" />
+            <Text style={[styles.actionText, { color: "#FCA5A5" }]}>Delete</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       <Modal visible={filterVisible} transparent animationType="fade" onRequestClose={() => setFilterVisible(false)}>
         <View style={styles.filterOverlay}>
@@ -546,6 +690,54 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "800",
   },
+  selectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+  },
+  selectionCountText: {
+    fontSize: 16,
+    fontWeight: "900",
+  },
+  headerIcon: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectionOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255,255,255,0.1)",
+    padding: 6,
+  },
+  checkCircle: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "#fff",
+    backgroundColor: "rgba(0,0,0,0.2)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectionActionBar: {
+    position: "absolute",
+    bottom: 30,
+    left: 20,
+    right: 20,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: "#111827",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-around",
+    paddingHorizontal: 20,
+    zIndex: 100,
+  },
+  actionItem: { alignItems: "center", gap: 4 },
+  actionText: { color: "#fff", fontSize: 10, fontWeight: "800" },
   videoCard: {
     backgroundColor: "#fff",
     borderRadius: 10,

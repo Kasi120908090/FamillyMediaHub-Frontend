@@ -7,6 +7,7 @@ export const BACKUP_QUEUE_STATUS = {
   FAILED: "FAILED",
 };
 
+const CACHE_TABLE = "media_cache";
 const QUEUE_KEY = "@family-media-hub/backup-queue";
 const META_KEY = "@family-media-hub/backup-meta";
 const TABLE_NAME = "backup_queue";
@@ -159,6 +160,20 @@ const createSQLiteStore = () => {
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           completed_at TEXT
+        )`
+      );
+
+      await run(
+        `CREATE TABLE IF NOT EXISTS ${CACHE_TABLE} (
+          id TEXT PRIMARY KEY NOT NULL,
+          thumbnailUri TEXT,
+          fullUri TEXT,
+          cachedUri TEXT,
+          width INTEGER,
+          height INTEGER,
+          size INTEGER,
+          lastViewed TEXT,
+          updatedAt TEXT
         )`
       );
 

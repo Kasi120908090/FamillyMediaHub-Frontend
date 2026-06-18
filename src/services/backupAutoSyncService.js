@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as FileSystem from "expo-file-system/legacy";
+import * as FileSystem from "expo-file-system";
 import * as MediaLibrary from "expo-media-library";
 import { backupService } from "./backupService";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
@@ -46,8 +46,6 @@ const quickSignature = (value) => {
 const createAutoBackupId = (asset, fileSize) =>
   `auto-${quickSignature(
     [
-      asset.id,
-      asset.uri,
       asset.filename,
       fileSize || asset.fileSize || 0,
       asset.modificationTime || asset.creationTime || 0,
@@ -67,6 +65,11 @@ const getMimeType = (asset) => {
 };
 
 const getFileSize = async (uri, fallbackSize = 0) => {
+  const existingSize = Number(fallbackSize || 0);
+  if (existingSize > 0) {
+    return existingSize;
+  }
+
   if (!uri) {
     return Number(fallbackSize || 0);
   }
@@ -89,7 +92,7 @@ const isAutoSyncEnabled = async (settings) => {
   return Boolean(resolvedSettings.enabled) && !stopRequested;
 };
 
-const getStopResult = () => ({
+const getStopResult = (reason = STOPPED_REASON) => ({
   queued: [],
   scanned: 0,
   skipped: true,
@@ -97,17 +100,26 @@ const getStopResult = () => ({
 });
 
 const getMediaPermission = async () => {
-  const result = await ensureMediaLibraryPermissions();
+  try {
+    const result = await ensureMediaLibraryPermissions();
 
-  if (result.granted) {
-    return true;
+    if (
+      result.granted || 
+      result.accessPrivileges === "all" || 
+      result.accessPrivileges === "limited"
+    ) {
+      return true;
+    }
+
+    if (result.permanent) {
+      throw new Error(`Media library permission denied permanently: ${result.message}`);
+    }
+
+    throw new Error(`Media library permission denied: ${result.message}`);
+  } catch (error) {
+    console.warn("[BackupService] Permission check failed:", error.message);
+    return false;
   }
-
-  if (result.permanent) {
-    throw new Error(`Media library permission denied permanently: ${result.message}`);
-  }
-
-  throw new Error(`Media library permission denied: ${result.message}`);
 };
 
 const normalizeMediaType = (mediaType) => {
@@ -175,7 +187,9 @@ const getDeviceMediaCounts = async () => {
   return counts;
 };
 
-const scanMediaAssets = async (settings) => {
+const scanMediaAssets = async (settings, options = {}) => {
+  const lastScanAtTimestamp = options.lastScanAt ? new Date(options.lastScanAt).getTime() : 0;
+
   if (!(await isAutoSyncEnabled(settings))) {
     return {
       assets: [],
@@ -225,8 +239,9 @@ const scanMediaAssets = async (settings) => {
   const limit = Math.max(1, Number(settings.scanLimit || DEFAULT_SCAN_LIMIT));
   const discovered = [];
   let after = null;
+  let reachedLastScan = false;
 
-  while (discovered.length < limit) {
+  while (discovered.length < limit && !reachedLastScan) {
     if (!(await isAutoSyncEnabled(settings))) {
       return {
         assets: [],
@@ -236,7 +251,7 @@ const scanMediaAssets = async (settings) => {
 
     try {
       const queryOptions = {
-        first: Math.min(100, limit - discovered.length),
+        first: Math.min(500, limit - discovered.length),
         after,
       };
 
@@ -252,10 +267,16 @@ const scanMediaAssets = async (settings) => {
 
       const response = await MediaLibrary.getAssetsAsync(queryOptions);
 
-      console.log("[BackupScan] Response batch - found", response?.assets?.length || 0, "assets");
-
       const pageAssets = Array.isArray(response?.assets) ? response.assets : [];
-      discovered.push(...pageAssets);
+      
+      for (const asset of pageAssets) {
+        if (lastScanAtTimestamp > 0 && asset.modificationTime < lastScanAtTimestamp) {
+          reachedLastScan = true;
+          console.log("[BackupScan] Reached assets older than last scan time. Stopping discovery.");
+          break;
+        }
+        discovered.push(asset);
+      }
 
       console.log("[BackupScan] Total discovered so far:", discovered.length);
 
@@ -442,6 +463,7 @@ export const backupAutoSyncService = {
 
   scanAndEnqueue: async ({ deviceId, childId, settings } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
+    const meta = await backupQueueMetaStore.get();
 
     if (!resolvedSettings.enabled || stopRequested) {
       await backupQueueMetaStore.merge({
@@ -459,7 +481,7 @@ export const backupAutoSyncService = {
       return { queued: [], scanned: 0, skippedReason: "no backup device is linked" };
     }
 
-    const scanResult = await scanMediaAssets(resolvedSettings);
+    const scanResult = await scanMediaAssets(resolvedSettings, { lastScanAt: meta?.last_autosync_scan_at });
 
     if (scanResult.skippedReason) {
       await backupQueueMetaStore.merge({
@@ -497,8 +519,14 @@ export const backupAutoSyncService = {
       const existing = queuedMap.get(asset.id);
       if (!activeQueuedIds.has(asset.id)) {
         newAssets.push(asset);
-      } else if (existing && !existing.duration && asset.duration > 0) {
-        migrationPromises.push(backupQueueStore.update(asset.id, { duration: asset.duration }));
+      } else if (existing) {
+        const updates = {};
+        if (existing.local_uri !== asset.uri) updates.local_uri = asset.uri;
+        if (!existing.duration && asset.duration > 0) updates.duration = asset.duration;
+
+        if (Object.keys(updates).length > 0) {
+          migrationPromises.push(backupQueueStore.update(asset.id, updates));
+        }
       }
     }
 
@@ -649,6 +677,7 @@ export const backupAutoSyncService = {
 
   scanMediaNow: async ({ deviceId, childId, settings } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
+    const meta = await backupQueueMetaStore.get();
 
     if (!resolvedSettings.enabled || stopRequested) {
       return {
@@ -667,7 +696,7 @@ export const backupAutoSyncService = {
     }
 
     try {
-      const scanResult = await scanMediaAssets(resolvedSettings);
+      const scanResult = await scanMediaAssets(resolvedSettings, { lastScanAt: meta?.last_autosync_scan_at });
 
       if (scanResult.skippedReason) {
         const isPermissionError = scanResult.skippedReason.includes("permission");
@@ -704,8 +733,17 @@ export const backupAutoSyncService = {
         const existing = queuedMap.get(asset.id);
         if (!existing) {
           newAssets.push(asset);
-        } else if ((existing.duration === 0 || !existing.duration) && asset.duration > 0) {
-          migrationPromises.push(backupQueueStore.update(asset.id, { duration: asset.duration }));
+        } else {
+          const updates = {};
+          // Handle restored devices where the local URI/Path changed but the file is the same fingerprint
+          if (existing.local_uri !== asset.uri) updates.local_uri = asset.uri;
+          if ((existing.duration === 0 || !existing.duration) && asset.duration > 0) {
+            updates.duration = asset.duration;
+          }
+
+          if (Object.keys(updates).length > 0) {
+            migrationPromises.push(backupQueueStore.update(asset.id, updates));
+          }
         }
       }
 
@@ -747,6 +785,7 @@ export const backupAutoSyncService = {
       };
     } catch (error) {
       const stopped = error?.message === STOPPED_REASON || stopRequested;
+      const isPermissionError = String(error?.message || "").toLowerCase().includes("permission");
 
       await backupQueueMetaStore.merge({
         last_autosync_scan_error: stopped ? "" : error?.message || "Manual scan failed",
@@ -759,7 +798,7 @@ export const backupAutoSyncService = {
         scanned: 0,
         error: stopped ? undefined : error?.message,
         skippedReason: stopped ? STOPPED_REASON : undefined,
-        permissionError: error?.message?.includes("permission"),
+        permissionError: isPermissionError,
       };
     }
   },
@@ -776,6 +815,7 @@ export const backupAutoSyncService = {
       alreadyGranted: result.alreadyGranted,
       permanent: result.permanent,
       message: result.message,
+      accessPrivileges: result.accessPrivileges,
     };
   },
 
@@ -786,6 +826,7 @@ export const backupAutoSyncService = {
       alreadyGranted: result.alreadyGranted,
       permanent: result.permanent,
       message: result.message,
+      accessPrivileges: result.accessPrivileges,
     };
   },
 

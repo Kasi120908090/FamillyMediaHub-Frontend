@@ -12,10 +12,13 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import { Image } from "expo-image";
 import PagerView from "react-native-pager-view";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage from "./CachedImage";
 import ZoomableMedia from "./ZoomableMedia";
+import { getVideoThumbnailUri, getMediaSource, prefetchMedia } from "../../utils/media";
+import { useAuth } from "../../hooks/useAuth";
 
 const getImageKey = (item, index) => {
   const stablePart =
@@ -42,6 +45,7 @@ export default function MediaViewer({
   getImageSource,
   getImageTitle,
 }) {
+  const { authToken } = useAuth();
   const pagerRef = useRef(null);
   const autoHideTimer = useRef(null);
   const insets = useSafeAreaInsets();
@@ -84,6 +88,14 @@ export default function MediaViewer({
       clearTimeout(autoHideTimer.current);
     };
   }, [initialIndex, visible]);
+
+  useEffect(() => {
+    if (visible && images.length > 0) {
+      const nextItems = images.slice(activeIndex + 1, activeIndex + 4);
+      const prevItems = activeIndex > 0 ? [images[activeIndex - 1]] : [];
+      prefetchMedia([...prevItems, ...nextItems], authToken);
+    }
+  }, [activeIndex, visible, images, authToken]);
 
   const resetAutoHide = () => {
     clearTimeout(autoHideTimer.current);
@@ -172,23 +184,31 @@ export default function MediaViewer({
           scrollEnabled={!isZoomed}
           offscreenPageLimit={1}
         >
-          {images.map((item, index) => (
-            <View key={getImageKey(item, index)} style={[styles.page, { width, height }]}> 
-              <View style={styles.pageContent} onTouchStart={resetAutoHide}>
-                <ZoomableMedia
-                  resetKey={getImageKey(item, index)}
-                  onZoomChange={onZoomChange}
-                  onSwipeDown={handleClose}
-                >
-                  <CachedImage
-                    source={getImageSource ? getImageSource(item) : { uri: getImageUri(item) }}
-                    style={[styles.image, { width, height }]}
-                    resizeMode="contain"
-                  />
-                </ZoomableMedia>
+          {images.map((item, index) => {
+            // Progressive Windowing: Only render neighbors for performance
+            const isNear = Math.abs(index - activeIndex) <= 2;
+            if (!isNear) return <View key={getImageKey(item, index)} />;
+
+            return (
+              <View key={getImageKey(item, index)} style={[styles.page, { width, height }]}> 
+                <View style={styles.pageContent} onTouchStart={resetAutoHide}>
+                  <ZoomableMedia
+                    resetKey={getImageKey(item, index)}
+                    onZoomChange={onZoomChange}
+                    onSwipeDown={handleClose}
+                  >
+                    <CachedImage
+                      source={getImageSource ? getImageSource(item) : { uri: getImageUri(item) }}
+                      placeholder={{ uri: getVideoThumbnailUri(item) }}
+                      style={[styles.image, { width, height }]}
+                      contentFit="contain"
+                      transition={250}
+                    />
+                  </ZoomableMedia>
+                </View>
               </View>
-            </View>
-          ))}
+            );
+          })}
         </PagerView>
 
         {controlsVisible ? (

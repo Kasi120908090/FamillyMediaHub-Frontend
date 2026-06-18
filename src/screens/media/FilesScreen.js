@@ -2,11 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert,
   InteractionManager,
+  ActivityIndicator,
   Linking,
   Modal,
   Platform,
+  Share as RNShare,
   Share,
   StyleSheet,
+  RefreshControl,
   Text,
   TouchableOpacity,
   View,
@@ -28,6 +31,7 @@ import {
   getFriendlyTitle,
   getReadableSize,
   softShadow,
+  spacing,
   ui,
 } from "../../components/media/MediaDesign";
 import { moderateScale } from "../../theme/responsive";
@@ -36,6 +40,7 @@ import { useTheme } from "../../context/ThemeContext";
 import { resolveMediaUri } from "../../services/api";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
 import { getMediaSource } from "../../utils/media";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
 
 const getFileItemKey = (item, index) => {
@@ -178,12 +183,16 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     isChildAccount,
     authToken,
     moveMediaToRecycleBin,
+    loadChildMedia,
   } = useProfile();
 
   const { theme } = useTheme();
+  const insets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const [searchQuery, setSearchQuery] = useState("");
   const [isGridView, setIsGridView] = useState(true);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(new Set());
   const [filterVisible, setFilterVisible] = useState(false);
   const [datePickerTarget, setDatePickerTarget] = useState(null);
   const [startDate, setStartDate] = useState(null);
@@ -194,6 +203,67 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   const [selectedVideoFile, setSelectedVideoFile] = useState(null);
   const [selectedVideoThumbnailUri, setSelectedVideoThumbnailUri] = useState(null);
   const [sceneReady, setSceneReady] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  const loadMoreFiles = useCallback(async () => {
+    if (isLoadingMore) return;
+    setIsLoadingMore(true);
+    // paginate here
+    setTimeout(() => setIsLoadingMore(false), 1500);
+  }, [isLoadingMore]);
+
+  const exitSelectionMode = useCallback(() => {
+    setIsSelectionMode(false);
+    setSelectedIds(new Set());
+  }, []);
+
+  const toggleSelection = useCallback((id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+        if (next.size === 0) setIsSelectionMode(false);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleBatchDelete = useCallback(() => {
+    const itemsToDelete = files.filter(item => selectedIds.has(String(item.id)));
+    Alert.alert("Delete Files", `Delete ${selectedIds.size} files?`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Delete", style: "destructive", onPress: async () => {
+          for (const item of itemsToDelete) await moveMediaToRecycleBin(item);
+          exitSelectionMode();
+      }}
+    ]);
+  }, [files, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
+
+  const handleBatchShare = useCallback(async () => {
+    const itemsToShare = files.filter(item => selectedIds.has(String(item.id)));
+    const uris = itemsToShare.map(item => getFileUri(item)).filter(Boolean);
+
+    try {
+      await RNShare.share({
+        message: `Sharing ${uris.length} files from Family Media Hub`,
+        url: Platform.OS === 'ios' ? uris[0] : uris.join('\n'),
+      });
+    } catch (error) {
+      Alert.alert("Error", "Could not share items.");
+    }
+  }, [files, selectedIds]);
+
+  const onRefresh = useCallback(async () => {
+    setIsRefreshing(true);
+    try {
+      await loadChildMedia(isChildAccount ? selectedChildId : null);
+    } finally {
+      setIsRefreshing(false);
+    }
+  }, [isChildAccount, loadChildMedia, selectedChildId]);
 
   useEffect(() => {
     const task = InteractionManager.runAfterInteractions(() => {
@@ -371,13 +441,28 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
       const contentType = getContentType(item);
       const isImage = contentType.startsWith("image/") || isImageExtension(fileName);
       const isVideo = contentType.startsWith("video/") || isVideoExtension(fileName);
+      const itemId = String(item.id);
+      const isSelected = selectedIds.has(itemId);
 
       return (
         <TouchableOpacity
-          style={[styles.fileGridCard, softShadow, { backgroundColor: theme.card }]}
-          onPress={() => openFileDirectly(item)}
-          onLongPress={() => showFileActions(item)}
-          activeOpacity={0.86}
+          style={[
+            styles.fileGridCard, 
+            softShadow, 
+            { 
+              backgroundColor: theme.card,
+              borderWidth: isSelected ? 3 : 0,
+              borderColor: theme.primary,
+              transform: [{ scale: isSelected ? 0.94 : 1 }]
+            }
+          ]}
+          onPress={() => isSelectionMode ? toggleSelection(itemId) : openFileDirectly(item)}
+          onLongPress={() => {
+            if (!isSelectionMode) {
+              setIsSelectionMode(true);
+              setSelectedIds(new Set([itemId]));
+            }
+          }}
         >
           <View style={styles.cardPreview}>
             {isImage ? (
@@ -391,6 +476,13 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
                   size={42}
                   color={getFileTone(fileName, contentType).color}
                 />
+              </View>
+            )}
+            {isSelectionMode && (
+              <View style={styles.selectionOverlay}>
+                <View style={[styles.checkCircle, isSelected && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
+                  {isSelected && <Ionicons name="checkmark" size={10} color="#fff" />}
+                </View>
               </View>
             )}
           </View>
@@ -437,6 +529,17 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         contentContainerStyle={styles.listContent}
         estimatedItemSize={160}
         removeClippedSubviews
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={onRefresh}
+            colors={[theme.primary]}
+            tintColor={theme.primary}
+          />
+        }
+        onEndReached={loadMoreFiles}
+        onEndReachedThreshold={0.5}
+        ListFooterComponent={isLoadingMore ? <ActivityIndicator style={{ margin: 20 }} color={theme.primary} /> : null}
         renderItem={renderFileItem}
         ListEmptyComponent={
           !sceneReady ? null :
