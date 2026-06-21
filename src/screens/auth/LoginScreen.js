@@ -12,6 +12,7 @@ import CustomInput from "../../components/CustomInput";
 import { useAuth } from "../../hooks/useAuth";
 import { useTheme } from "../../context/ThemeContext";
 import { getDefaultAuthenticatedRoute } from "../../utils/auth";
+import { logError, logEvent } from "../../utils/logger";
 
 export default function LoginScreen({ navigation }) {
   const { isSubmitting, login } = useAuth();
@@ -20,6 +21,7 @@ export default function LoginScreen({ navigation }) {
   const [password, setPassword] = useState("");
   const [usernameError, setUsernameError] = useState("");
   const [passwordError, setPasswordError] = useState("");
+  const signInInFlightRef = React.useRef(false);
 
   const validateForm = () => {
     let isValid = true;
@@ -45,22 +47,37 @@ export default function LoginScreen({ navigation }) {
   };
 
   const handleSignIn = async () => {
+    if (signInInFlightRef.current) {
+      return;
+    }
+
     if (!validateForm()) {
       return;
     }
 
+    signInInFlightRef.current = true;
     try {
+      logEvent("[LOGIN_START]", { screen: "LoginScreen", username: username.trim() });
       const response = await login({
         username: username.trim(),
         password,
       });
+      const targetRoute = response?.route || getDefaultAuthenticatedRoute(response?.user);
 
+      logEvent("[NAVIGATION_RESET]", {
+        from: "LoginScreen",
+        to: targetRoute,
+      });
+      logEvent(targetRoute === "MainTabs" ? "[NAVIGATE_HOME]" : "[CURRENT_ROUTE]", targetRoute);
       navigation.reset({
         index: 0,
-        routes: [{ name: response?.route || getDefaultAuthenticatedRoute(response?.user) }],
+        routes: [{ name: targetRoute }],
       });
     } catch (error) {
+      logError("[LOGIN_FAILURE]", error, { screen: "LoginScreen" });
       Alert.alert("Login failed", error.message);
+    } finally {
+      signInInFlightRef.current = false;
     }
   };
 

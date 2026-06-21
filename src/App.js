@@ -22,9 +22,16 @@ import {
   discoverBackend,
   watchBackendNetworkChanges,
 } from "./services/backendDiscoveryService";
+import {
+  installGlobalErrorHandlers,
+  logError,
+  logEvent,
+} from "./utils/logger";
 
 enableScreens(true);
 enableFreeze(true);
+installGlobalErrorHandlers();
+logEvent("[APP_START]");
 
 function BackupAutoSyncController() {
   const { authToken, currentUser, parentDevices, refreshDevices } = useProfile();
@@ -52,21 +59,59 @@ function ThemedNavigation() {
   };
 
   return (
-    <NavigationContainer theme={navigationTheme}>
+    <NavigationContainer
+      theme={navigationTheme}
+      onReady={() => logEvent("[CURRENT_ROUTE]", "Splash")}
+      onStateChange={(state) => {
+        const route = state?.routes?.[state.index || 0];
+        logEvent("[CURRENT_ROUTE]", route?.name || "unknown");
+      }}
+    >
       <StackNavigator />
     </NavigationContainer>
   );
 }
 
+class AppErrorBoundary extends React.Component {
+  state = { error: null };
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidCatch(error, info) {
+    logError("[UNHANDLED_ERROR]", error, {
+      componentStack: info?.componentStack,
+    });
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <View style={styles.backendGate}>
+          <View style={styles.backendCard}>
+            <Text style={styles.backendTitle}>Something went wrong</Text>
+            <Text style={styles.backendMessage}>
+              Restart the app and check the production logs for [UNHANDLED_ERROR].
+            </Text>
+          </View>
+        </View>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
 function BackendGate({ children }) {
   const [status, setStatus] = React.useState("scanning");
-  const [message, setMessage] = React.useState("Scanning this Wi-Fi for backend...");
+  const [message, setMessage] = React.useState("Scanning this Network for device...");
   const [progress, setProgress] = React.useState({ checked: 0, total: 254 });
   const [networkDetails, setNetworkDetails] = React.useState({ ipAddress: "", subnet: "" });
 
   const runDiscovery = React.useCallback(async () => {
     setStatus("scanning");
-    setMessage("Scanning this Wi-Fi for backend...");
+    setMessage("Scanning this Network for device...");
     setProgress({ checked: 0, total: 254 });
 
     try {
@@ -80,7 +125,7 @@ function BackendGate({ children }) {
         setMessage("");
       } else {
         setStatus("not-found");
-        setMessage(result.message || "Backend not found on this Wi-Fi");
+        setMessage(result.message || "Device not found on this Network");
       }
 
       setNetworkDetails({
@@ -89,7 +134,7 @@ function BackendGate({ children }) {
       });
     } catch {
       setStatus("not-found");
-      setMessage("Backend not found on this Wi-Fi");
+      setMessage("Device not found on this Network");
     }
   }, []);
 
@@ -103,7 +148,7 @@ function BackendGate({ children }) {
           setMessage("");
         } else {
           setStatus("not-found");
-          setMessage("Backend not found on this Wi-Fi");
+          setMessage("Device not found on this Network");
         }
 
         setNetworkDetails({
@@ -113,7 +158,7 @@ function BackendGate({ children }) {
       },
       () => {
         setStatus("scanning");
-        setMessage("Wi-Fi changed. Scanning again...");
+        setMessage("Network changed. Scanning again...");
         setProgress({ checked: 0, total: 254 });
       },
       (nextProgress) => setProgress(nextProgress)
@@ -133,7 +178,7 @@ function BackendGate({ children }) {
           <ActivityIndicator size="large" color="#5A23E5" />
         ) : null}
         <Text style={styles.backendTitle}>
-          {status === "scanning" ? "Finding backend" : "Backend not found on this Wi-Fi"}
+          {status === "scanning" ? "Finding device" : "Device not found on this Network"}
         </Text>
         <Text style={styles.backendMessage}>
           {status === "scanning"
@@ -162,14 +207,16 @@ export default function App() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>
-        <ThemeProvider>
-          <BackendGate>
-            <ProfileProvider>
-              <BackupAutoSyncController />
-              <ThemedNavigation />
-            </ProfileProvider>
-          </BackendGate>
-        </ThemeProvider>
+        <AppErrorBoundary>
+          <ThemeProvider>
+            <BackendGate>
+              <ProfileProvider>
+                <BackupAutoSyncController />
+                <ThemedNavigation />
+              </ProfileProvider>
+            </BackendGate>
+          </ThemeProvider>
+        </AppErrorBoundary>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );

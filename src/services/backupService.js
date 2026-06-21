@@ -1,10 +1,10 @@
-import * as FileSystem from "expo-file-system";
+import * as FileSystem from "expo-file-system/legacy";
 import { ENDPOINTS } from "../config/endpoints";
 import { apiRequest } from "./api";
+import { ChunkUploader, DEFAULT_CHUNK_SIZE } from "./backup/ChunkUploader";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
-import { Sha256, base64ToBytes } from "../utils/sha256";
+import { mediaFilterService } from "./media/MediaFilterService";
 
-const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024;
 const STOPPED_REASON = "auto sync is disabled";
 
 const getUploadId = (response) =>
@@ -95,8 +95,8 @@ const getBackupItems = (response) => {
 
 const createBackupInitBody = (item, sha256Hash) => ({
   filename: item.file_name,
-  file_size: Number(item.file_size || 0),
-  sha256_hash: sha256Hash,
+  file_size: item.file_size ?? null,
+  sha256_hash: sha256Hash || undefined,
   device_id: Number(item.device_id || 0),
   mime_type: item.content_type || "application/octet-stream",
   duration: item.duration || 0,
@@ -118,118 +118,184 @@ const initBackupUpload = async (item, sha256Hash, token) => {
   });
 };
 
-const readBytes = async (uri, position, length) => {
-  const base64 = await FileSystem.readAsStringAsync(uri, {
-    encoding: FileSystem.EncodingType.Base64,
-    position,
-    length,
-  });
+const sanitizeFileName = (value) =>
+  String(value || "backup-file").replace(/[^a-zA-Z0-9._-]/g, "_").slice(-120) || "backup-file";
 
-  return base64ToBytes(base64);
-};
+const isBackupReadableCacheUri = (uri) =>
+  Boolean(FileSystem.cacheDirectory && String(uri || "").startsWith(`${FileSystem.cacheDirectory}backup-readable-`));
 
-const bytesToBase64 = (bytes) => {
-  let binary = "";
-  const chunkSize = 0x8000;
-
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    const chunk = bytes.subarray(index, index + chunkSize);
-    binary += String.fromCharCode(...chunk);
+const getLocalFileSize = async (uri) => {
+  if (!uri) {
+    return 0;
   }
-
-  if (typeof btoa === "function") {
-    return btoa(binary);
-  }
-
-  throw new Error("Unable to encode backup chunk for upload.");
-};
-
-const createChunkFileUri = (uploadId, start) =>
-  `${FileSystem.cacheDirectory || ""}backup-${uploadId}-${start}.part`;
-
-const isFieldRequiredError = (error) =>
-  error?.status === 422 ||
-  String(error?.message || "").toLowerCase().includes("field required");
-
-const uploadChunk = async ({ uploadId, item, token, start, end, fileSize, bytes, signal }) => {
-  const headers = {
-    "Content-Type": item.content_type || "application/octet-stream",
-    "Content-Range": `bytes ${start}-${end}/${fileSize}`,
-  };
 
   try {
-    return await apiRequest(ENDPOINTS.backup.upload(uploadId), {
-      method: "PUT",
-      token,
-      rawBody: bytes,
-      headers,
-      signal,
-    });
+    const info = await FileSystem.getInfoAsync(uri, { size: true });
+    return Number(info?.size || 0) || null;
   } catch (error) {
-    if (!isFieldRequiredError(error)) {
-      throw error;
-    }
-
-    const chunkUri = createChunkFileUri(uploadId, start);
-    const formData = new FormData();
-
-    await FileSystem.writeAsStringAsync(chunkUri, bytesToBase64(bytes), {
-      encoding: FileSystem.EncodingType.Base64,
-    });
-
-    formData.append("chunk", {
-      uri: chunkUri,
-      name: `${item.file_name}.part-${start}`,
-      type: item.content_type || "application/octet-stream",
-    });
-    formData.append("file", {
-      uri: chunkUri,
-      name: `${item.file_name}.part-${start}`,
-      type: item.content_type || "application/octet-stream",
-    });
-    formData.append("start", String(start));
-    formData.append("end", String(end));
-    formData.append("file_size", String(fileSize));
-    formData.append("total_size", String(fileSize));
-
-    try {
-      return await apiRequest(ENDPOINTS.backup.upload(uploadId), {
-        method: "PUT",
-        token,
-        body: formData,
-        headers: {
-          "Content-Range": `bytes ${start}-${end}/${fileSize}`,
-        },
-        signal,
-      });
-    } catch (formError) {
-      throw new Error(`Backup chunk upload failed: ${formError.message}`);
-    } finally {
-      FileSystem.deleteAsync(chunkUri, { idempotent: true }).catch(() => {});
-    }
+    return null;
   }
 };
+
+const canReadBackupUri = async (uri) => {
+  if (!uri) {
+    return false;
+  }
+
+  try {
+    const info = await FileSystem.getInfoAsync(uri, { size: true });
+    return info?.exists !== false;
+  } catch (error) {
+    return false;
+  }
+};
+
+const createReadableBackupUri = async (item) => {
+  if (!FileSystem.cacheDirectory || !item?.local_uri) {
+    return null;
+  }
+
+  const cacheUri = `${FileSystem.cacheDirectory}backup-readable-${item.id}-${sanitizeFileName(item.file_name)}`;
+
+  try {
+    await FileSystem.deleteAsync(cacheUri, { idempotent: true });
+    await FileSystem.copyAsync({ from: item.local_uri, to: cacheUri });
+    const copiedSize = await getLocalFileSize(cacheUri);
+
+    if (copiedSize > 0) {
+      return { uri: cacheUri, size: copiedSize };
+    }
+
+    await FileSystem.deleteAsync(cacheUri, { idempotent: true });
+  } catch (error) {
+    await FileSystem.deleteAsync(cacheUri, { idempotent: true }).catch(() => {});
+  }
+
+  return null;
+};
+
+const resolveBackupItemFile = async (item) => {
+  let fileSize = item.file_size ?? null;
+  const localSize = await getLocalFileSize(item.local_uri);
+  const readable = (await canReadBackupUri(item.local_uri));
+
+  if (readable) {
+    return localSize && fileSize !== localSize ? backupQueueStore.update(item.id, { file_size: localSize }) : item;
+  }
+
+  const readableFile = await createReadableBackupUri(item);
+
+  if (readableFile?.uri && readableFile.size > 0) {
+    return backupQueueStore.update(item.id, {
+      local_uri: readableFile.uri,
+      file_size: readableFile.size,
+    });
+  }
+
+  console.warn("[UploadWorker] File is not directly readable; keeping item queued with unknown size", {
+    id: item.id,
+    name: item.file_name,
+    size: fileSize ?? "unknown",
+  });
+  return item;
+};
+
+const cleanupReadableBackupFile = async (item) => {
+  if (isBackupReadableCacheUri(item?.local_uri)) {
+    await FileSystem.deleteAsync(item.local_uri, { idempotent: true }).catch(() => {});
+  }
+};
+
 
 const computeFileHash = async (item, onProgress, options = {}) => {
   if (item.sha256_hash) {
     return item.sha256_hash;
   }
 
-  const hash = new Sha256();
   const fileSize = Number(item.file_size || 0);
-  let position = 0;
 
-  while (position < fileSize) {
-    await throwIfStopped(options);
-
-    const length = Math.min(DEFAULT_CHUNK_SIZE, fileSize - position);
-    const bytes = await readBytes(item.local_uri, position, length);
-    hash.update(bytes);
-    position += length;
-    onProgress?.({ phase: "hashing", bytesReceived: position, totalBytes: fileSize });
+  if (!fileSize) {
+    console.warn("[UploadWorker] Skipping pre-upload hash because file size is unknown", {
+      id: item.id,
+      name: item.file_name,
+    });
+    return "";
   }
 
-  return hash.digest();
+  console.warn("[UploadWorker] Skipping client-side SHA-256 hash to avoid Base64 memory pressure during large uploads", {
+    id: item.id,
+    name: item.file_name,
+    size: fileSize,
+  });
+  onProgress?.({ phase: "preparing", bytesReceived: 0, totalBytes: fileSize });
+  return "";
+};
+
+const getQueueItemKind = (item = {}) => {
+  const contentType = String(item.content_type || "").toLowerCase();
+  const fileName = String(item.file_name || item.local_uri || "").toLowerCase();
+
+  if (contentType.startsWith("video/") || /\.(mp4|mov|mkv|avi|webm)$/.test(fileName)) {
+    return "video";
+  }
+
+  if (contentType.startsWith("image/") || /\.(jpg|jpeg|png|heic|heif|webp|gif)$/.test(fileName)) {
+    return "photo";
+  }
+
+  return "file";
+};
+
+const filterQueueItemsByMediaTypes = (items, mediaTypes) => {
+  if (!Array.isArray(mediaTypes) || mediaTypes.length < 1) {
+    return items;
+  }
+
+  const allowedTypes = new Set(mediaTypes);
+  return items.filter((item) => allowedTypes.has(getQueueItemKind(item)));
+};
+
+const uploadUnknownSizeFile = async ({ uploadId, item, token, signal, onProgress }) => {
+  const formData = new FormData();
+  formData.append("file", {
+    uri: item.local_uri,
+    name: item.file_name,
+    type: item.content_type || "application/octet-stream",
+  });
+  formData.append("file_size_unknown", "true");
+
+  const response = await apiRequest(ENDPOINTS.backup.upload(uploadId), {
+    method: "PUT",
+    token,
+    body: formData,
+    signal,
+  });
+
+  const bytesReceived = getBytesReceived(response);
+  onProgress?.({
+    phase: "uploading",
+    bytesReceived,
+    totalBytes: null,
+    progress: null,
+  });
+
+  return bytesReceived;
+};
+
+const runWithConcurrency = async (items, limit, worker) => {
+  const results = [];
+  let cursor = 0;
+
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const currentIndex = cursor;
+      cursor += 1;
+      results[currentIndex] = await worker(items[currentIndex]);
+    }
+  });
+
+  await Promise.all(runners);
+  return results.filter(Boolean);
 };
 
 export const backupService = {
@@ -249,9 +315,10 @@ export const backupService = {
 
   enqueueAssets: async (assets, defaults = {}) => {
     await backupQueueStore.init();
+    await backupQueueStore.clearInvalidZeroByte();
     const queuedItems = [];
 
-    for (const asset of assets) {
+    for (const asset of mediaFilterService.filterSupported(assets)) {
       const item = backupQueueStore.createItem(asset, defaults);
       queuedItems.push(await backupQueueStore.upsert(item));
     }
@@ -273,9 +340,7 @@ export const backupService = {
     const emitProgress = (progress) => options.onProgress?.({ item: current, ...progress });
 
     try {
-      if (Number(current.file_size || 0) < 1) {
-        throw new Error("File is empty (0 bytes) and cannot be backed up.");
-      }
+      current = await resolveBackupItemFile(current);
 
       current = await backupQueueStore.update(current.id, {
         status: BACKUP_QUEUE_STATUS.UPLOADING,
@@ -336,35 +401,29 @@ export const backupService = {
 
       const fileSize = Number(current.file_size || 0);
 
-      while (bytesReceived < fileSize) {
-        await throwIfStopped(options);
-
-        const length = Math.min(DEFAULT_CHUNK_SIZE, fileSize - bytesReceived);
-        const start = bytesReceived;
-        const end = start + length - 1;
-        const bytes = await readBytes(current.local_uri, start, length);
-
-        await throwIfStopped(options);
-
-        const uploadResponse = await uploadChunk({
+      if (!fileSize) {
+        bytesReceived = await uploadUnknownSizeFile({
           uploadId,
           item: current,
           token,
-          start,
-          end,
-          fileSize,
-          bytes,
           signal: options.signal,
+          onProgress: emitProgress,
         });
-
-        bytesReceived = getBytesReceived(uploadResponse) || start + bytes.length;
         current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
-        emitProgress({
-          phase: "uploading",
-          bytesReceived,
-          totalBytes: fileSize,
-          progress: fileSize ? bytesReceived / fileSize : 0,
+      }
+
+      if (fileSize > 0 && bytesReceived < fileSize) {
+        const uploader = new ChunkUploader({ chunkSize: DEFAULT_CHUNK_SIZE });
+        const uploadResult = await uploader.uploadKnownSize({
+          item: current,
+          uploadId,
+          token,
+          startAt: bytesReceived,
+          signal: options.signal,
+          onProgress: emitProgress,
         });
+        bytesReceived = uploadResult.bytesReceived;
+        current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
       }
 
       await throwIfStopped(options);
@@ -379,12 +438,14 @@ export const backupService = {
         throw new Error("The backup server did not confirm completion.");
       }
 
-      return backupQueueStore.update(current.id, {
+      const completedItem = await backupQueueStore.update(current.id, {
         status: BACKUP_QUEUE_STATUS.COMPLETE,
-        bytes_received: fileSize,
+        bytes_received: fileSize || bytesReceived,
         error: "",
         completed_at: new Date().toISOString(),
       });
+      await cleanupReadableBackupFile(current);
+      return completedItem;
     } catch (error) {
       if (error?.name === "AbortError" || error?.name === "SyncStoppedError" || error?.message === STOPPED_REASON) {
         await backupQueueStore.update(current.id, {
@@ -397,6 +458,8 @@ export const backupService = {
       await backupQueueStore.update(current.id, {
         status: BACKUP_QUEUE_STATUS.FAILED,
         error: error.message,
+        attempts: Number(current.attempts || 0) + 1,
+        next_retry_at: new Date(Date.now() + Math.min(5 * 60 * 1000, 2000 * 2 ** Number(current.attempts || 0))).toISOString(),
       });
       throw error;
     }
@@ -404,35 +467,42 @@ export const backupService = {
 
   resumeQueue: async (token, options = {}) => {
     await backupQueueStore.init();
-    const activeItems = Array.isArray(options.items) && options.items.length
-      ? options.items
-      : await backupQueueStore.getActive();
+    const activeItems = filterQueueItemsByMediaTypes(
+      Array.isArray(options.items) && options.items.length
+        ? options.items
+        : await backupQueueStore.getActive(),
+      options.mediaTypes
+    );
     const completed = [];
 
     let hasFailures = false;
 
-    for (const item of activeItems) {
+    const concurrency = Math.max(1, Math.min(5, Number(options.concurrency || 3)));
+
+    await runWithConcurrency(activeItems, concurrency, async (item) => {
       if (!(await shouldContinueSync(options))) {
-        break;
+        return null;
       }
 
       try {
         const latest = await backupQueueStore.getById(item.id);
         if (!latest || latest.status === BACKUP_QUEUE_STATUS.COMPLETE) {
-          continue;
+          return null;
         }
 
         const result = await backupService.syncQueueItem(latest, token, options);
         completed.push(result);
+        return result;
       } catch (error) {
         if (error?.name === "SyncStoppedError" || error?.message === STOPPED_REASON) {
-          break;
+          return null;
         }
 
-        console.error(`[Backup] Failed to sync item ${item.id}:`, error);
+        console.error(`[UploadWorker] Failed to sync item ${item.id}:`, error?.message);
         hasFailures = true;
+        return null;
       }
-    }
+    });
 
     await backupQueueMetaStore.merge({
       last_resume_at: new Date().toISOString(),
@@ -446,6 +516,7 @@ export const backupService = {
 
   getQueueSnapshot: async () => {
     await backupQueueStore.init();
+    await backupQueueStore.clearInvalidZeroByte();
     const [items, meta] = await Promise.all([
       backupQueueStore.getAll(),
       backupQueueMetaStore.get(),

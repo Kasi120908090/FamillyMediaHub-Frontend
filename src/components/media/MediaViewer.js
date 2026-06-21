@@ -1,6 +1,16 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+﻿import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Alert,
+  Animated,
+  AppState,
+  FlatList,
   Modal,
   Platform,
   Share,
@@ -12,158 +22,612 @@ import {
   useWindowDimensions,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { Image } from "expo-image";
-import PagerView from "react-native-pager-view";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage from "./CachedImage";
+import VideoPlayer from "./VideoPlayer";
 import ZoomableMedia from "./ZoomableMedia";
-import { getVideoThumbnailUri, getMediaSource, prefetchMedia } from "../../utils/media";
+import {
+  getMediaSource,
+  getMediaUri,
+  getVideoStreamSource,
+  getVideoThumbnailSource,
+  prefetchMedia,
+} from "../../utils/media";
 import { useAuth } from "../../hooks/useAuth";
+import {
+  clearVideoProgress,
+  getVideoProgressVideoKey,
+  loadVideoProgress,
+  saveVideoProgress,
+  shouldOfferResume,
+} from "../../utils/videoProgress";
+import { ContinueWatchingModal } from "../modals";
 
-const getImageKey = (item, index) => {
-  const stablePart =
+const PROGRESS_SAVE_INTERVAL_MS = 5000;
+
+const isVideoValue = (value = "") => String(value).toLowerCase().startsWith("video/");
+const isImageValue = (value = "") => String(value).toLowerCase().startsWith("image/");
+
+export const getMediaViewerItemId = (item, index = 0) =>
+  String(
     item?.id ??
-    item?.file_path ??
-    item?.previewUri ??
-    item?.stored_file_name ??
-    item?.original_file_name ??
-    item?.uri ??
-    item?.local_uri ??
-    item?.localUri ??
-    String(index);
+      item?.file_path ??
+      item?.previewUri ??
+      item?.stored_file_name ??
+      item?.original_file_name ??
+      item?.uri ??
+      item?.local_uri ??
+      item?.localUri ??
+      index
+  );
 
-  return `image-${stablePart}`;
+const getMediaViewerType = (item) => {
+  const explicitType = String(item?.type || "").toLowerCase();
+  const category = String(item?.category || "").toLowerCase();
+  const contentType = String(item?.content_type || item?.mime_type || item?.mimeType || "").toLowerCase();
+  const uri = String(
+    item?.uri ||
+      item?.previewUri ||
+      item?.localUri ||
+      item?.local_uri ||
+      item?.file_path ||
+      item?.original_file_name ||
+      item?.stored_file_name ||
+      ""
+  ).toLowerCase();
+
+  if (explicitType === "video" || category === "videos" || category === "video" || isVideoValue(contentType)) {
+    return "video";
+  }
+
+  if (explicitType === "image" || category === "images" || category === "image" || isImageValue(contentType)) {
+    return "image";
+  }
+
+  if (/\.(mp4|mov|m4v|webm|mkv|3gp)(\?|$)/.test(uri)) {
+    return "video";
+  }
+
+  return "image";
 };
 
+export const useMediaViewerData = ({
+  mediaItems,
+  images,
+  initialIndex,
+  sourceType,
+}) => {
+  const items = useMemo(
+    () => (Array.isArray(mediaItems) ? mediaItems : Array.isArray(images) ? images : []),
+    [images, mediaItems]
+  );
+
+  const safeInitialIndex = useMemo(() => {
+    if (!items.length) {
+      return 0;
+    }
+
+    return Math.min(Math.max(Number(initialIndex) || 0, 0), items.length - 1);
+  }, [initialIndex, items.length]);
+
+  return {
+    items,
+    safeInitialIndex,
+    sourceType: sourceType || (mediaItems ? "gallery" : "images"),
+  };
+};
+
+export const useActiveVideo = (items, currentIndex) =>
+  useMemo(() => {
+    const activeItem = items[currentIndex];
+    return activeItem && getMediaViewerType(activeItem) === "video"
+      ? getMediaViewerItemId(activeItem, currentIndex)
+      : null;
+  }, [currentIndex, items]);
+
+export const useMediaNavigation = ({ items, initialIndex, visible, listRef, width }) => {
+  const [currentIndex, setCurrentIndex] = useState(initialIndex);
+
+  useEffect(() => {
+    if (!visible) {
+      return;
+    }
+
+    if (!items.length) {
+      setCurrentIndex(0);
+      return;
+    }
+
+    const targetIndex = Math.min(Math.max(initialIndex, 0), items.length - 1);
+    setCurrentIndex(targetIndex);
+    requestAnimationFrame(() => {
+      listRef.current?.scrollToIndex?.({
+        index: targetIndex,
+        animated: false,
+      });
+    });
+  }, [initialIndex, items.length, listRef, visible]);
+
+  const getItemLayout = useCallback(
+    (_, index) => ({
+      length: width,
+      offset: width * index,
+      index,
+    }),
+    [width]
+  );
+
+  const handleMomentumScrollEnd = useCallback(
+    (event) => {
+      const nextIndex = Math.round(event.nativeEvent.contentOffset.x / width);
+      if (nextIndex >= 0 && nextIndex < items.length) {
+        console.log("[SWIPE_END]", { index: nextIndex });
+        console.log("[IMAGE_INDEX]", nextIndex);
+        setCurrentIndex(nextIndex);
+      }
+    },
+    [items.length, width]
+  );
+
+  const handleScrollToIndexFailed = useCallback(
+    ({ index }) => {
+      requestAnimationFrame(() => {
+        listRef.current?.scrollToOffset?.({
+          offset: width * Math.min(Math.max(index, 0), Math.max(items.length - 1, 0)),
+          animated: false,
+        });
+      });
+    },
+    [items.length, listRef, width]
+  );
+
+  return {
+    currentIndex,
+    getItemLayout,
+    handleMomentumScrollEnd,
+    handleScrollToIndexFailed,
+    setCurrentIndex,
+  };
+};
+
+const MediaViewerPage = memo(function MediaViewerPage({
+  item,
+  index,
+  activeVideoId,
+  authToken,
+  getItemSource,
+  getItemUri,
+  mediaTitle,
+  height,
+  progressOwner,
+  onClose,
+  onSingleTap,
+  onVideoInteraction,
+  onZoomChange,
+  width,
+}) {
+  const itemId = getMediaViewerItemId(item, index);
+  const type = getMediaViewerType(item);
+  const currentMediaId = getVideoProgressVideoKey(item);
+  const isActiveVideo = type === "video" && activeVideoId === itemId;
+  const lastSavedAtRef = useRef(0);
+  const lastProgressRef = useRef({ currentTime: 0, duration: 0 });
+  const [savedProgress, setSavedProgress] = useState(null);
+  const [resumeChoice, setResumeChoice] = useState(null);
+  const [progressLoading, setProgressLoading] = useState(false);
+
+  const handleZoomChange = useCallback(
+    (scale) => {
+      onZoomChange(itemId, scale);
+    },
+    [itemId, onZoomChange]
+  );
+
+  const persistProgress = useCallback(
+    (progress = lastProgressRef.current) => {
+      if (type !== "video" || !item || !resumeChoice) return;
+      const currentTime = Number(progress?.currentTime || 0);
+      const duration = Number(progress?.duration || 0);
+      if (currentTime <= 0) return;
+      saveVideoProgress(
+        progressOwner,
+        item,
+        {
+          positionSeconds: currentTime,
+          durationSeconds: duration,
+        },
+        { token: authToken }
+      );
+    },
+    [authToken, item, progressOwner, resumeChoice, type]
+  );
+
+  useEffect(() => {
+    if (type !== "video" || !item) {
+      setSavedProgress(null);
+      setResumeChoice(null);
+      setProgressLoading(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    lastSavedAtRef.current = 0;
+    lastProgressRef.current = { currentTime: 0, duration: 0 };
+    setSavedProgress(null);
+    setResumeChoice(null);
+    setProgressLoading(true);
+
+    loadVideoProgress(progressOwner, item, { token: authToken }).then((progress) => {
+      if (cancelled) return;
+      console.log("[MediaViewer] Video resume progress loaded", {
+        itemId,
+        hasProgress: Boolean(progress),
+        positionSeconds: progress?.positionSeconds,
+        durationSeconds: progress?.durationSeconds,
+      });
+      setSavedProgress(progress);
+      setResumeChoice(progress ? null : "beginning");
+      setProgressLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+      persistProgress();
+    };
+  }, [authToken, itemId, type]);
+
+  useEffect(() => {
+    if (type !== "video") return undefined;
+
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState !== "active") {
+        persistProgress();
+      }
+    });
+
+    return () => subscription.remove?.();
+  }, [persistProgress, type]);
+
+  const handlePlaybackProgress = useCallback(
+    (progress) => {
+      lastProgressRef.current = progress;
+      if (!isActiveVideo || !resumeChoice) return;
+
+      const now = Date.now();
+      if (now - lastSavedAtRef.current < PROGRESS_SAVE_INTERVAL_MS) return;
+      lastSavedAtRef.current = now;
+      persistProgress(progress);
+    },
+    [isActiveVideo, persistProgress, resumeChoice]
+  );
+
+  const handlePlaybackEnd = useCallback((progress = {}) => {
+    if (type === "video" && item) {
+      const currentTime = Number(progress.currentTime || 0);
+      const duration = Number(progress.duration || 0);
+      if (!duration || duration - currentTime > 2) return;
+      clearVideoProgress(progressOwner, item, { token: authToken });
+      setSavedProgress(null);
+      setResumeChoice("beginning");
+    }
+  }, [authToken, item, progressOwner, type]);
+
+  const handleContinueWatching = useCallback(() => {
+    setResumeChoice("continue");
+  }, []);
+
+  const handlePlayFromBeginning = useCallback(() => {
+    if (item) {
+      clearVideoProgress(progressOwner, item, { token: authToken });
+    }
+    setSavedProgress(null);
+    setResumeChoice("beginning");
+  }, [authToken, item, progressOwner]);
+
+  const showResumePrompt =
+    type === "video" &&
+    isActiveVideo &&
+    Boolean(currentMediaId) &&
+    Boolean(savedProgress && !resumeChoice && !progressLoading) &&
+    shouldOfferResume(savedProgress, currentMediaId);
+  const shouldPlayVideo = isActiveVideo && Boolean(resumeChoice) && !progressLoading;
+  const initialPositionSeconds =
+    resumeChoice === "continue" && shouldOfferResume(savedProgress, currentMediaId)
+      ? savedProgress?.lastPosition ?? savedProgress?.positionSeconds ?? 0
+      : 0;
+  const videoSource = useMemo(
+    () =>
+      type === "video"
+        ? getVideoStreamSource(item, authToken) || getMediaSource(item, authToken, getItemUri(item))
+        : null,
+    [authToken, getItemUri, item, type]
+  );
+
+  if (type === "video") {
+    return (
+      <View style={[styles.page, { width, height }]}>
+        <TouchableOpacity
+          style={styles.pageTapLayer}
+          activeOpacity={1}
+          onPress={showResumePrompt ? undefined : onSingleTap}
+        >
+          <VideoPlayer
+            source={videoSource}
+            style={styles.video}
+            contentFit="contain"
+            nativeControls
+            shouldPlay={shouldPlayVideo}
+            initialPositionSeconds={initialPositionSeconds}
+            surfaceType="textureView"
+            posterSource={getVideoThumbnailSource(item, authToken)}
+            onPlaybackProgress={handlePlaybackProgress}
+            onPlaybackEnd={handlePlaybackEnd}
+            onControlsInteraction={onVideoInteraction}
+          />
+        </TouchableOpacity>
+        <ContinueWatchingModal
+          visible={showResumePrompt}
+          thumbnailSource={getVideoThumbnailSource(item, authToken)}
+          title={mediaTitle}
+          positionSeconds={savedProgress?.positionSeconds}
+          durationSeconds={savedProgress?.durationSeconds}
+          onContinue={handleContinueWatching}
+          onStartOver={handlePlayFromBeginning}
+          onClose={handlePlayFromBeginning}
+        />
+      </View>
+    );
+  }
+
+  return (
+    <View style={[styles.page, { width, height }]}>
+      <View style={styles.pageContent} onTouchEnd={onSingleTap}>
+        <ZoomableMedia
+          resetKey={itemId}
+          onZoomChange={handleZoomChange}
+          onSwipeDown={onClose}
+          panActivation="zoomed"
+        >
+          <CachedImage
+            source={getItemSource(item)}
+            placeholder={getVideoThumbnailSource(item, authToken)}
+            style={[styles.image, { width, height }]}
+            contentFit="contain"
+            transition={220}
+          />
+        </ZoomableMedia>
+      </View>
+    </View>
+  );
+});
 export default function MediaViewer({
+  mediaItems,
   images,
   initialIndex = 0,
+  sourceType = "gallery",
   visible,
   onClose,
   onDelete,
   getImageUri,
   getImageSource,
   getImageTitle,
+  progressOwner = null,
 }) {
   const { authToken } = useAuth();
-  const pagerRef = useRef(null);
+  const listRef = useRef(null);
   const autoHideTimer = useRef(null);
+  const controlsOpacity = useRef(new Animated.Value(1)).current;
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  const [activeIndex, setActiveIndex] = useState(initialIndex);
   const [menuVisible, setMenuVisible] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
-  const [isZoomed, setIsZoomed] = useState(false);
+  const [zoomedItemId, setZoomedItemId] = useState(null);
 
-  const activeImage = images[Math.max(0, Math.min(activeIndex, images.length - 1))] || null;
-  const title = useMemo(
-    () => getImageTitle(activeImage) || "Image",
-    [activeImage, getImageTitle]
+  const { items, safeInitialIndex } = useMediaViewerData({
+    mediaItems,
+    images,
+    initialIndex,
+    sourceType,
+  });
+  const {
+    currentIndex,
+    getItemLayout,
+    handleMomentumScrollEnd,
+    handleScrollToIndexFailed,
+    setCurrentIndex,
+  } = useMediaNavigation({
+    items,
+    initialIndex: safeInitialIndex,
+    visible,
+    listRef,
+    width,
+  });
+  const activeVideoId = useActiveVideo(items, currentIndex);
+  const activeItem = items[currentIndex] || null;
+  const activeType = activeItem ? getMediaViewerType(activeItem) : "image";
+  const isZoomed = Boolean(zoomedItemId);
+
+  const getItemUri = useCallback(
+    (item) => (getImageUri ? getImageUri(item) : getMediaUri(item)),
+    [getImageUri]
   );
+
+  const getItemSource = useCallback(
+    (item) =>
+      getImageSource ? getImageSource(item) : getMediaSource(item, authToken, getItemUri(item)),
+    [authToken, getImageSource, getItemUri]
+  );
+
+  const getItemTitle = useCallback(
+    (item) =>
+      getImageTitle?.(item) ||
+      item?.original_file_name ||
+      item?.stored_file_name ||
+      (getMediaViewerType(item) === "video" ? "Video" : "Image"),
+    [getImageTitle]
+  );
+
+  const title = useMemo(() => getItemTitle(activeItem), [activeItem, getItemTitle]);
   const subtitle = useMemo(
-    () => (images.length ? `${activeIndex + 1} of ${images.length}` : ""),
-    [activeIndex, images.length]
+    () => (items.length ? `${currentIndex + 1} of ${items.length}` : ""),
+    [currentIndex, items.length]
   );
+
+  useEffect(() => {
+    Animated.timing(controlsOpacity, {
+      toValue: controlsVisible ? 1 : 0,
+      duration: 180,
+      useNativeDriver: true,
+    }).start();
+  }, [controlsOpacity, controlsVisible]);
 
   useEffect(() => {
     if (!visible) {
       return undefined;
     }
 
-    setActiveIndex(initialIndex);
     setControlsVisible(true);
     setMenuVisible(false);
-    setIsZoomed(false);
-
-    if (pagerRef.current && typeof pagerRef.current.setPage === "function") {
-      pagerRef.current.setPage(initialIndex);
-    }
+    setZoomedItemId(null);
 
     autoHideTimer.current = setTimeout(() => {
       setControlsVisible(false);
       setMenuVisible(false);
-    }, 3000);
+    }, 3500);
 
-    return () => {
-      clearTimeout(autoHideTimer.current);
-    };
-  }, [initialIndex, visible]);
+    return () => clearTimeout(autoHideTimer.current);
+  }, [visible]);
 
   useEffect(() => {
-    if (visible && images.length > 0) {
-      const nextItems = images.slice(activeIndex + 1, activeIndex + 4);
-      const prevItems = activeIndex > 0 ? [images[activeIndex - 1]] : [];
-      prefetchMedia([...prevItems, ...nextItems], authToken);
-    }
-  }, [activeIndex, visible, images, authToken]);
+    setZoomedItemId(null);
+  }, [currentIndex]);
 
-  const resetAutoHide = () => {
+  useEffect(() => {
+    if (visible && items.length > 0) {
+      const nearItems = items.slice(Math.max(currentIndex - 1, 0), currentIndex + 3);
+      prefetchMedia(nearItems, authToken);
+    }
+  }, [authToken, currentIndex, items, visible]);
+
+  const resetAutoHide = useCallback(() => {
     clearTimeout(autoHideTimer.current);
     setControlsVisible(true);
     setMenuVisible(false);
     autoHideTimer.current = setTimeout(() => {
       setControlsVisible(false);
       setMenuVisible(false);
-    }, 3000);
-  };
+    }, 3500);
+  }, []);
 
-  const handleClose = () => {
+  const toggleControls = useCallback(() => {
+    clearTimeout(autoHideTimer.current);
+    setControlsVisible((current) => {
+      const nextVisible = !current;
+      if (nextVisible) {
+        autoHideTimer.current = setTimeout(() => {
+          setControlsVisible(false);
+          setMenuVisible(false);
+        }, 3500);
+      } else {
+        setMenuVisible(false);
+      }
+      return nextVisible;
+    });
+  }, []);
+
+  const handleClose = useCallback(() => {
     clearTimeout(autoHideTimer.current);
     onClose?.();
-  };
+  }, [onClose]);
 
-  const handleShare = async () => {
-    if (!activeImage) {
+  const handleZoomChange = useCallback((itemId, scale) => {
+    setZoomedItemId(scale > 1 ? itemId : null);
+  }, []);
+
+  const handleShare = useCallback(async () => {
+    if (!activeItem) {
       return;
     }
+
+    const uri = getItemUri(activeItem);
 
     try {
       await Share.share({
-        title: getImageTitle(activeImage),
-        message: getImageUri(activeImage),
-        url: Platform.OS === "ios" ? getImageUri(activeImage) : undefined,
+        title: getItemTitle(activeItem),
+        message: uri,
+        url: Platform.OS === "ios" ? uri : undefined,
       });
     } catch {
-      Alert.alert("Share unavailable", "This image could not be shared right now.");
+      Alert.alert("Share unavailable", "This item could not be shared right now.");
     }
-  };
+  }, [activeItem, getItemTitle, getItemUri]);
 
-  const handleDelete = () => {
-    if (!activeImage || !onDelete) {
+  const handleDelete = useCallback(() => {
+    if (!activeItem || !onDelete) {
       return;
     }
 
     setMenuVisible(false);
-    Alert.alert("Move to Recycle Bin", "This image will be moved to Recycle Bin.", [
+    Alert.alert("Move to Recycle Bin", "This item will be moved to Recycle Bin.", [
       { text: "Cancel", style: "cancel" },
       {
         text: "Move",
         style: "destructive",
         onPress: () => {
-          onDelete(activeImage);
+          onDelete(activeItem);
           handleClose();
         },
       },
     ]);
-  };
+  }, [activeItem, handleClose, onDelete]);
 
-  const handleMenuToggle = () => {
+  const handleMenuToggle = useCallback(() => {
     setMenuVisible((current) => !current);
     resetAutoHide();
-  };
+  }, [resetAutoHide]);
 
-  const handlePageSelected = ({ nativeEvent }) => {
-    setActiveIndex(nativeEvent.position);
-    setMenuVisible(false);
+  const handleVideoInteraction = useCallback(() => {
     resetAutoHide();
-  };
+  }, [resetAutoHide]);
 
-  const onZoomChange = (scale) => {
-    setIsZoomed(scale > 1);
-    if (scale <= 1) {
-      resetAutoHide();
-    }
-  };
+  const renderItem = useCallback(
+    ({ item, index }) => (
+      <MediaViewerPage
+        item={item}
+        index={index}
+        activeVideoId={activeVideoId}
+        authToken={authToken}
+        getItemSource={getItemSource}
+        getItemUri={getItemUri}
+        mediaTitle={getItemTitle(item)}
+        height={height}
+        onClose={handleClose}
+        progressOwner={progressOwner}
+        onSingleTap={toggleControls}
+        onVideoInteraction={handleVideoInteraction}
+        onZoomChange={handleZoomChange}
+        width={width}
+      />
+    ),
+    [
+      activeVideoId,
+      authToken,
+      getItemSource,
+      getItemUri,
+      handleClose,
+      handleVideoInteraction,
+      handleZoomChange,
+      height,
+      progressOwner,
+      toggleControls,
+      width,
+    ]
+  );
+
+  const keyExtractor = useCallback(
+    (item, index) => `${sourceType}-${getMediaViewerItemId(item, index)}`,
+    [sourceType]
+  );
 
   return (
     <Modal
@@ -176,110 +640,114 @@ export default function MediaViewer({
     >
       <StatusBar hidden={visible} barStyle="light-content" translucent backgroundColor="transparent" />
       <View style={styles.container}>
-        <PagerView
-          ref={pagerRef}
-          style={styles.pager}
-          initialPage={initialIndex}
-          onPageSelected={handlePageSelected}
+        <FlatList
+          ref={listRef}
+          data={items}
+          renderItem={renderItem}
+          keyExtractor={keyExtractor}
+          horizontal
+          pagingEnabled
           scrollEnabled={!isZoomed}
-          offscreenPageLimit={1}
+          onScrollBeginDrag={() => console.log("[SWIPE_START]", { index: currentIndex })}
+          initialScrollIndex={items.length ? safeInitialIndex : undefined}
+          getItemLayout={getItemLayout}
+          onMomentumScrollEnd={handleMomentumScrollEnd}
+          onScrollToIndexFailed={handleScrollToIndexFailed}
+          showsHorizontalScrollIndicator={false}
+          windowSize={5}
+          initialNumToRender={1}
+          maxToRenderPerBatch={2}
+          removeClippedSubviews={Platform.OS !== "ios"}
+          extraData={`${activeVideoId}-${zoomedItemId}-${width}-${height}`}
+        />
+
+        <Animated.View
+          pointerEvents={controlsVisible ? "auto" : "none"}
+          style={[
+            styles.topOverlay,
+            {
+              paddingTop: insets.top + 8,
+              paddingBottom: 12,
+              opacity: controlsOpacity
+            }
+          ]}
         >
-          {images.map((item, index) => {
-            // Progressive Windowing: Only render neighbors for performance
-            const isNear = Math.abs(index - activeIndex) <= 2;
-            if (!isNear) return <View key={getImageKey(item, index)} />;
-
-            return (
-              <View key={getImageKey(item, index)} style={[styles.page, { width, height }]}> 
-                <View style={styles.pageContent} onTouchStart={resetAutoHide}>
-                  <ZoomableMedia
-                    resetKey={getImageKey(item, index)}
-                    onZoomChange={onZoomChange}
-                    onSwipeDown={handleClose}
-                  >
-                    <CachedImage
-                      source={getImageSource ? getImageSource(item) : { uri: getImageUri(item) }}
-                      placeholder={{ uri: getVideoThumbnailUri(item) }}
-                      style={[styles.image, { width, height }]}
-                      contentFit="contain"
-                      transition={250}
-                    />
-                  </ZoomableMedia>
-                </View>
-              </View>
-            );
-          })}
-        </PagerView>
-
-        {controlsVisible ? (
-          <View style={[styles.topOverlay, { paddingTop: insets.top + 14 }]}> 
-            <View style={styles.topBar}>
-              <TouchableOpacity style={styles.iconButton} onPress={handleClose}>
-                <Ionicons name="chevron-back" size={28} color="#fff" />
-              </TouchableOpacity>
-              <View style={styles.titleWrap}>
-                <Text style={styles.titleText} numberOfLines={1}>
-                  {title}
-                </Text>
-                <Text style={styles.subtitleText}>{subtitle}</Text>
-              </View>
-              <TouchableOpacity style={styles.iconButton} onPress={handleMenuToggle}>
-                <Ionicons name="ellipsis-vertical" size={24} color="#fff" />
-              </TouchableOpacity>
+          <View style={styles.topBar}>
+            <TouchableOpacity style={styles.iconButton} onPress={handleClose}>
+              <Ionicons name="chevron-back" size={30} color="#fff" />
+            </TouchableOpacity>
+            <View style={styles.titleWrap}>
+              <Text style={styles.titleText} numberOfLines={1}>
+                {title}
+              </Text>
+              <Text style={styles.subtitleText}>
+                {activeType === "video" ? `${subtitle} â€¢ Video` : subtitle}
+              </Text>
             </View>
-            {menuVisible ? (
-              <View style={styles.menuSheet}>
-                <TouchableOpacity style={styles.menuItem} onPress={handleShare}>
-                  <Ionicons name="share-social-outline" size={18} color="#fff" />
-                  <Text style={styles.menuText}>Share</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.menuItem} onPress={() => Alert.alert("Info", "Details will be available soon.") }>
-                  <Ionicons name="information-circle-outline" size={18} color="#fff" />
-                  <Text style={styles.menuText}>Info</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.menuItem} onPress={() => Alert.alert("Favorite", "Favorite will be available soon.") }>
-                  <Ionicons name="heart-outline" size={18} color="#fff" />
-                  <Text style={styles.menuText}>Favorite</Text>
-                </TouchableOpacity>
-                {onDelete ? (
-                  <TouchableOpacity style={styles.menuItem} onPress={handleDelete}>
-                    <Ionicons name="trash-outline" size={18} color="#FCA5A5" />
-                    <Text style={[styles.menuText, styles.deleteText]}>Delete</Text>
-                  </TouchableOpacity>
-                ) : null}
-              </View>
-            ) : null}
+            <TouchableOpacity style={styles.iconButton} onPress={handleMenuToggle}>
+              <Ionicons name="ellipsis-vertical" size={26} color="#fff" />
+            </TouchableOpacity>
           </View>
-        ) : null}
-
-        {controlsVisible ? (
-          <View style={[styles.bottomOverlay, { paddingBottom: insets.bottom + 14 }]}> 
-            <TouchableOpacity style={styles.actionButton} onPress={handleShare}>
-              <Ionicons name="share-social-outline" size={22} color="#fff" />
-              <Text style={styles.actionLabel}>Share</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.actionButton}
-              onPress={() => Alert.alert("Favorite", "Favorite will be available soon.")}
-            >
-              <Ionicons name="heart-outline" size={22} color="#fff" />
-              <Text style={styles.actionLabel}>Favorite</Text>
-            </TouchableOpacity>
-            {onDelete ? (
-              <TouchableOpacity style={styles.actionButton} onPress={handleDelete}>
-                <Ionicons name="trash-outline" size={22} color="#FCA5A5" />
-                <Text style={[styles.actionLabel, styles.deleteText]}>Delete</Text>
+          {menuVisible ? (
+            <View style={styles.menuSheet}>
+              <TouchableOpacity style={styles.menuItem} onPress={handleShare}>
+                <Ionicons name="share-social-outline" size={18} color="#fff" />
+                <Text style={styles.menuText}>Share</Text>
               </TouchableOpacity>
-            ) : null}
-            <TouchableOpacity
-              style={styles.actionButton}
-              onPress={() => Alert.alert("Info", "Image details will be available soon.")}
-            >
-              <Ionicons name="information-circle-outline" size={22} color="#fff" />
-              <Text style={styles.actionLabel}>Info</Text>
+              <TouchableOpacity style={styles.menuItem} onPress={() => Alert.alert("Info", "Details will be available soon.")}>
+                <Ionicons name="information-circle-outline" size={18} color="#fff" />
+                <Text style={styles.menuText}>Info</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.menuItem} onPress={() => Alert.alert("Favorite", "Favorite will be available soon.")}>
+                <Ionicons name="heart-outline" size={18} color="#fff" />
+                <Text style={styles.menuText}>Favorite</Text>
+              </TouchableOpacity>
+              {onDelete ? (
+                <TouchableOpacity style={styles.menuItem} onPress={handleDelete}>
+                  <Ionicons name="trash-outline" size={18} color="#FCA5A5" />
+                  <Text style={[styles.menuText, styles.deleteText]}>Delete</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+          ) : null}
+        </Animated.View>
+
+        <Animated.View
+          pointerEvents={controlsVisible ? "auto" : "none"}
+          style={[styles.bottomOverlay, { paddingBottom: Math.max(insets.bottom, 16), opacity: controlsOpacity }]}
+        >
+          <TouchableOpacity style={styles.actionButton} onPress={handleShare}>
+            <Ionicons name="share-social-outline" size={26} color="#fff" />
+            <Text style={styles.actionLabel}>Share</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => Alert.alert("Favorite", "Favorite will be available soon.")}
+          >
+            <Ionicons name="heart-outline" size={26} color="#fff" />
+            <Text style={styles.actionLabel}>Favorite</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => Alert.alert("Edit", "Editing tools will be available soon.")}
+          >
+            <Ionicons name="create-outline" size={26} color="#fff" />
+            <Text style={styles.actionLabel}>Edit</Text>
+          </TouchableOpacity>
+          {onDelete ? (
+            <TouchableOpacity style={styles.actionButton} onPress={handleDelete}>
+              <Ionicons name="trash-outline" size={26} color="#FCA5A5" />
+              <Text style={[styles.actionLabel, styles.deleteText]}>Delete</Text>
             </TouchableOpacity>
-          </View>
-        ) : null}
+          ) : null}
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => Alert.alert("Info", "Item details will be available soon.")}
+          >
+            <Ionicons name="information-circle-outline" size={26} color="#fff" />
+            <Text style={styles.actionLabel}>Info</Text>
+          </TouchableOpacity>
+        </Animated.View>
       </View>
     </Modal>
   );
@@ -290,14 +758,15 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#000",
   },
-  pager: {
-    flex: 1,
-    backgroundColor: "#000",
-  },
   page: {
     justifyContent: "center",
     alignItems: "center",
     backgroundColor: "#000",
+  },
+  pageTapLayer: {
+    flex: 1,
+    width: "100%",
+    height: "100%",
   },
   pageContent: {
     flex: 1,
@@ -308,12 +777,17 @@ const styles = StyleSheet.create({
     width: "100%",
     height: "100%",
   },
+  video: {
+    width: "100%",
+    height: "100%",
+    backgroundColor: "#000",
+  },
   topOverlay: {
     position: "absolute",
     left: 0,
     right: 0,
     zIndex: 9,
-    backgroundColor: "rgba(0,0,0,0.28)",
+    backgroundColor: "#000000",
   },
   topBar: {
     flexDirection: "row",
@@ -333,12 +807,12 @@ const styles = StyleSheet.create({
   },
   titleText: {
     color: "#fff",
-    fontSize: 15,
-    fontWeight: "700",
+    fontSize: 17,
+    fontWeight: "800",
   },
   subtitleText: {
     color: "#D1D5DB",
-    fontSize: 12,
+    fontSize: 13,
     marginTop: 2,
   },
   menuSheet: {
@@ -346,7 +820,7 @@ const styles = StyleSheet.create({
     marginHorizontal: 14,
     borderRadius: 16,
     overflow: "hidden",
-    backgroundColor: "rgba(17,24,39,0.95)",
+    backgroundColor: "#000000",
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.14)",
   },
@@ -364,8 +838,8 @@ const styles = StyleSheet.create({
   },
   bottomOverlay: {
     position: "absolute",
-    left: 14,
-    right: 14,
+    left: 0,
+    right: 0,
     bottom: 0,
     zIndex: 9,
     flexDirection: "row",
@@ -373,18 +847,21 @@ const styles = StyleSheet.create({
     alignItems: "center",
     paddingVertical: 10,
     paddingHorizontal: 10,
-    borderRadius: 22,
-    backgroundColor: "rgba(0,0,0,0.64)",
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+    backgroundColor: "#000000",
   },
   actionButton: {
+    flex: 1,
+    minHeight: 54,
     alignItems: "center",
     justifyContent: "center",
     gap: 4,
   },
   actionLabel: {
     color: "#fff",
-    fontSize: 11,
-    fontWeight: "600",
+    fontSize: 12,
+    fontWeight: "700",
   },
   deleteText: {
     color: "#FCA5A5",

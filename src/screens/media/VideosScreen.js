@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   InteractionManager,
@@ -18,6 +18,7 @@ import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
+import MediaViewer from "../../components/media/MediaViewer";
 import { Share as RNShare } from "react-native";
 import {
   FadeInView,
@@ -29,6 +30,7 @@ import {
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
+import { galleryService } from "../../services/gallery";
 
 const getVideoItemKey = (item, index) => {
   if (!item) return `video-null-${index}`;
@@ -106,6 +108,7 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
     viewerProfile,
     mediaItems = [],
     selectedChildId,
+    canManageMedia,
     isChildAccount,
     loadChildMedia,
     moveMediaToRecycleBin,
@@ -125,6 +128,8 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(new Set());
+  const [viewerVisible, setViewerVisible] = useState(false);
+  const [viewerIndex, setViewerIndex] = useState(0);
 
   const exitSelectionMode = useCallback(() => {
     setIsSelectionMode(false);
@@ -193,7 +198,7 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
 
   const videos = useMemo(() => {
     const items = Array.isArray(mediaItems) ? mediaItems : [];
-    return (sceneReady ? items : [])
+    const scoped = (sceneReady ? items : [])
       .filter(
         (item) => {
           if (!isChildAccount || !selectedChildId) {
@@ -203,26 +208,15 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
           const itemChildId = getMediaChildId(item);
           return itemChildId !== null && String(itemChildId) === String(selectedChildId);
         }
-      )
-        .filter(
-          (item) => item.category === "videos" || item.content_type?.startsWith("video/")
-        )
-        .filter((item) => {
-          const itemDate = getItemDate(item);
-          const isAfterStart = startDate ? itemDate >= getStartOfDay(startDate) : true;
-          const isBeforeEnd = endDate ? itemDate <= getEndOfDay(endDate) : true;
-          return isAfterStart && isBeforeEnd;
-        })
-        .filter((item) =>
-          (item.original_file_name || item.stored_file_name || "")
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase())
-        )
-        .sort((firstItem, secondItem) =>
-          isDateReversed
-            ? getItemDate(firstItem) - getItemDate(secondItem)
-            : getItemDate(secondItem) - getItemDate(firstItem)
-        );
+      );
+
+    return galleryService.buildGallery(scoped, {
+      type: "videos",
+      searchQuery,
+      startDate: startDate ? getStartOfDay(startDate) : null,
+      endDate: endDate ? getEndOfDay(endDate) : null,
+      reversed: isDateReversed,
+    });
   }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed]);
 
   const groupedVideos = useMemo(() => {
@@ -263,11 +257,9 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
 
   const openVideo = useCallback((item) => {
     const index = videos.findIndex((v) => v.id === item.id);
-    navigation.navigate("FullScreenVideo", {
-      mediaItems: videos,
-      initialIndex: index >= 0 ? index : 0,
-    });
-  }, [navigation, videos]);
+    setViewerIndex(index >= 0 ? index : 0);
+    setViewerVisible(true);
+  }, [videos]);
 
   const handleDateChange = useCallback((_, selectedDate) => {
     if (Platform.OS === "android") {
@@ -492,6 +484,17 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
         </View>
       )}
 
+      <MediaViewer
+        mediaItems={videos}
+        initialIndex={viewerIndex}
+        sourceType="videos"
+        visible={viewerVisible}
+        onClose={() => setViewerVisible(false)}
+        onDelete={canManageMedia ? moveMediaToRecycleBin : null}
+        progressOwner={viewerProfile}
+        getImageTitle={(item) => item?.original_file_name || item?.stored_file_name || "Video"}
+      />
+
       <Modal visible={filterVisible} transparent animationType="fade" onRequestClose={() => setFilterVisible(false)}>
         <View style={styles.filterOverlay}>
           <TouchableOpacity
@@ -658,7 +661,7 @@ const styles = StyleSheet.create({
   },
   listContent: {
     paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
-    paddingBottom: 28,
+    paddingBottom: 132,
   },
   section: {
     marginBottom: 22,
@@ -854,7 +857,7 @@ const styles = StyleSheet.create({
   },
   filterScrim: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.42)",
+    backgroundColor: "transparent",
   },
   filterPanel: {
     borderTopLeftRadius: 22,
@@ -862,6 +865,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 18,
     paddingBottom: 22,
+    shadowColor: "#111827",
+    shadowOpacity: 0.14,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: -8 },
+    elevation: 18,
   },
   filterHeader: {
     flexDirection: "row",
@@ -950,3 +958,4 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 });
+

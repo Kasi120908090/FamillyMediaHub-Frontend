@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Animated, StyleSheet, View } from "react-native";
 import {
   PanGestureHandler,
@@ -9,14 +9,13 @@ import {
 
 const MIN_SCALE = 1;
 const MAX_SCALE = 4;
-const DOUBLE_TAP_SCALE = 2.5;
-const SWIPE_DOWN_THRESHOLD = 150;
+const DOUBLE_TAP_SCALE = 2;
+const SWIPE_DOWN_THRESHOLD = 120;
 const SWIPE_DOWN_MAX_X_DELTA = 100;
-const ACTIVE_OFFSET = [-10, 10];
 
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 
-function ZoomableMedia({
+export default function ZoomableMedia({
   children,
   style,
   contentStyle,
@@ -24,6 +23,7 @@ function ZoomableMedia({
   onZoomChange,
   onSwipeDown,
   controls = true,
+  panActivation = "always",
 }) {
   const baseScale = useRef(new Animated.Value(1)).current;
   const pinchScale = useRef(new Animated.Value(1)).current;
@@ -41,186 +41,184 @@ function ZoomableMedia({
   const panRef = useRef(null);
   const pinchRef = useRef(null);
   const doubleTapRef = useRef(null);
-  const isZoomed = useRef(false);
-  const onZoomChangeRef = useRef(onZoomChange);
-  const lastReportedScaleRef = useRef(1);
-  const pinchSimultaneousHandlers = useMemo(() => [panRef, doubleTapRef], []);
-  const panSimultaneousHandlers = useMemo(() => [pinchRef, doubleTapRef], []);
-  const tapSimultaneousHandlers = useMemo(() => [pinchRef, panRef], []);
-
-  useEffect(() => {
-    onZoomChangeRef.current = onZoomChange;
-  }, [onZoomChange]);
-
-  const reportZoomChange = useCallback((nextScale) => {
-    if (Object.is(lastReportedScaleRef.current, nextScale)) {
-      return;
-    }
-
-    lastReportedScaleRef.current = nextScale;
-    onZoomChangeRef.current?.(nextScale);
-  }, []);
+  const [isZoomed, setIsZoomed] = useState(false);
+  const panEnabled = panActivation === "always" || isZoomed;
 
   useEffect(() => {
     baseScale.setValue(1);
     pinchScale.setValue(1);
     lastScale.current = 1;
     lastPan.current = { x: 0, y: 0 };
-    isZoomed.current = false;
-
+    setIsZoomed(false);
     Animated.parallel([
       Animated.spring(pan.x, { toValue: 0, useNativeDriver: true }),
       Animated.spring(pan.y, { toValue: 0, useNativeDriver: true }),
-    ]).start(() => {
-      pan.setOffset({ x: 0, y: 0 });
-      pan.setValue({ x: 0, y: 0 });
-    });
+    ]).start();
 
-    reportZoomChange(1);
-  }, [baseScale, pan, pinchScale, reportZoomChange, resetKey]);
+    onZoomChange?.(1);
+  }, [resetKey, onZoomChange]);
 
-  useEffect(() => {
-    return () => {
-      baseScale.stopAnimation();
-      pinchScale.stopAnimation();
-      pan.x.stopAnimation();
-      pan.y.stopAnimation();
-    };
-  }, [baseScale, pan.x, pan.y, pinchScale]);
-
-  const onLayout = useCallback((event) => {
+  const onLayout = (event) => {
     const { width, height } = event.nativeEvent.layout;
     containerSize.width = width;
     containerSize.height = height;
-  }, [containerSize]);
+  };
 
-  const onPinchEvent = useMemo(
-    () => Animated.event(
-      [{ nativeEvent: { scale: pinchScale } }],
-      { useNativeDriver: true }
-    ),
-    [pinchScale]
+  const onPinchEvent = Animated.event(
+    [{ nativeEvent: { scale: pinchScale } }],
+    { useNativeDriver: true }
   );
 
-  const onPinchStateChange = useCallback(({ nativeEvent }) => {
-    if (nativeEvent.oldState !== State.ACTIVE) {
-      return;
+  const onPinchStateChange = ({ nativeEvent }) => {
+    console.log("[GESTURE_STATE]", {
+      type: "pinch",
+      state: nativeEvent.state,
+      oldState: nativeEvent.oldState,
+      scale: nativeEvent.scale,
+    });
+
+    if (nativeEvent.oldState === State.ACTIVE) {
+      const { focalX, focalY, scale: gestureScale } = nativeEvent;
+      const nextScale = clamp(lastScale.current * gestureScale, MIN_SCALE, MAX_SCALE);
+
+      // Calculate the focal point relative to the center of the view
+      // This allows us to adjust the pan so the zoom follows the fingers
+      if (nextScale > MIN_SCALE && containerSize.width > 0 && focalX !== undefined) {
+        const centerX = containerSize.width / 2;
+        const centerY = containerSize.height / 2;
+
+        // Offset the pan by the distance from center * the change in scale
+        lastPan.current.x += (focalX - centerX) * (1 - gestureScale);
+        lastPan.current.y += (focalY - centerY) * (1 - gestureScale);
+
+        pan.setOffset(lastPan.current);
+        pan.setValue({ x: 0, y: 0 });
+      }
+
+      lastScale.current = nextScale;
+      setIsZoomed(nextScale > MIN_SCALE);
+      baseScale.setValue(nextScale);
+      pinchScale.setValue(1);
+
+      if (nextScale <= MIN_SCALE) {
+        lastPan.current = { x: 0, y: 0 };
+        Animated.parallel([
+          Animated.spring(pan.x, { toValue: 0, useNativeDriver: true }),
+          Animated.spring(pan.y, { toValue: 0, useNativeDriver: true }),
+        ]).start(() => {
+          pan.setOffset({ x: 0, y: 0 });
+          pan.setValue({ x: 0, y: 0 });
+        });
+      }
+
+      onZoomChange?.(nextScale > MIN_SCALE ? nextScale : 1);
     }
+  };
 
-    const { focalX, focalY, scale: gestureScale } = nativeEvent;
-    const nextScale = clamp(lastScale.current * gestureScale, MIN_SCALE, MAX_SCALE);
-
-    if (nextScale > MIN_SCALE && containerSize.width > 0 && focalX !== undefined) {
-      const centerX = containerSize.width / 2;
-      const centerY = containerSize.height / 2;
-
-      lastPan.current.x += (focalX - centerX) * (1 - gestureScale);
-      lastPan.current.y += (focalY - centerY) * (1 - gestureScale);
-
-      pan.setOffset(lastPan.current);
-      pan.setValue({ x: 0, y: 0 });
-    }
-
-    lastScale.current = nextScale;
-    baseScale.setValue(nextScale);
-    pinchScale.setValue(1);
-    isZoomed.current = nextScale > MIN_SCALE;
-    reportZoomChange(nextScale);
-
-    if (nextScale <= MIN_SCALE) {
-      lastPan.current = { x: 0, y: 0 };
-      pan.flattenOffset();
-      Animated.spring(pan, {
-        toValue: { x: 0, y: 0 },
-        useNativeDriver: true,
-      }).start();
-    }
-  }, [baseScale, containerSize, pan, pinchScale, reportZoomChange]);
-
-  const onPanEvent = useMemo(
-    () => Animated.event(
-      [{ nativeEvent: { translationX: pan.x, translationY: pan.y } }],
-      { useNativeDriver: true }
-    ),
-    [pan.x, pan.y]
+  const onPanEvent = Animated.event(
+    [{ nativeEvent: { translationX: pan.x, translationY: pan.y } }],
+    { useNativeDriver: true }
   );
 
-  const onPanStateChange = useCallback(({ nativeEvent }) => {
+  const onPanStateChange = ({ nativeEvent }) => {
+    console.log("[GESTURE_STATE]", {
+      type: "pan",
+      state: nativeEvent.state,
+      oldState: nativeEvent.oldState,
+      translationX: nativeEvent.translationX,
+      translationY: nativeEvent.translationY,
+      enabled: panEnabled,
+    });
+
     if (nativeEvent.state === State.BEGAN) {
       pan.setOffset(lastPan.current);
       pan.setValue({ x: 0, y: 0 });
     }
 
-    if (nativeEvent.oldState !== State.ACTIVE) {
-      return;
-    }
+    if (nativeEvent.oldState === State.ACTIVE) {
+      const translationX = nativeEvent.translationX;
+      const translationY = nativeEvent.translationY;
+      const totalX = lastPan.current.x + translationX;
+      const totalY = lastPan.current.y + translationY;
 
-    const translationX = nativeEvent.translationX;
-    const translationY = nativeEvent.translationY;
-    const totalX = lastPan.current.x + translationX;
-    const totalY = lastPan.current.y + translationY;
+      if (lastScale.current <= MIN_SCALE) {
+        if (
+          onSwipeDown &&
+          translationY > SWIPE_DOWN_THRESHOLD &&
+          Math.abs(translationX) < SWIPE_DOWN_MAX_X_DELTA
+        ) {
+          onSwipeDown();
+          return;
+        }
 
-    if (lastScale.current <= MIN_SCALE) {
-      if (
-        onSwipeDown &&
-        translationY > SWIPE_DOWN_THRESHOLD &&
-        Math.abs(translationX) < SWIPE_DOWN_MAX_X_DELTA
-      ) {
-        onSwipeDown();
-        return;
-      }
-
-      lastPan.current = { x: 0, y: 0 };
-      Animated.parallel([
-        Animated.spring(pan.x, { toValue: 0, useNativeDriver: true }),
-        Animated.spring(pan.y, { toValue: 0, useNativeDriver: true }),
-      ]).start(() => {
-        pan.setOffset({ x: 0, y: 0 });
+        lastPan.current = { x: 0, y: 0 };
+        Animated.parallel([
+          Animated.spring(pan.x, { toValue: 0, useNativeDriver: true }),
+          Animated.spring(pan.y, { toValue: 0, useNativeDriver: true }),
+        ]).start(() => {
+          pan.setOffset({ x: 0, y: 0 });
+          pan.setValue({ x: 0, y: 0 });
+        });
+      } else {
+        lastPan.current = { x: totalX, y: totalY };
+        pan.setOffset(lastPan.current);
         pan.setValue({ x: 0, y: 0 });
-      });
-      return;
+      }
     }
+  };
 
-    lastPan.current = { x: totalX, y: totalY };
-    pan.setOffset(lastPan.current);
-    pan.setValue({ x: 0, y: 0 });
-  }, [onSwipeDown, pan]);
+  const onDoubleTapStateChange = ({ nativeEvent }) => {
+    console.log("[GESTURE_STATE]", {
+      type: "double_tap",
+      state: nativeEvent.state,
+      oldState: nativeEvent.oldState,
+    });
 
-  const onDoubleTapStateChange = useCallback(({ nativeEvent }) => {
     if (nativeEvent.state !== State.ACTIVE) {
       return;
     }
 
     const nextScale = lastScale.current > MIN_SCALE ? MIN_SCALE : DOUBLE_TAP_SCALE;
     lastScale.current = nextScale;
-    isZoomed.current = nextScale > MIN_SCALE;
-    reportZoomChange(nextScale);
-
+    setIsZoomed(nextScale > MIN_SCALE);
     Animated.spring(baseScale, { toValue: nextScale, useNativeDriver: true }).start(() => {
       if (nextScale <= MIN_SCALE) {
         lastPan.current = { x: 0, y: 0 };
-        pan.flattenOffset();
-        Animated.spring(pan, {
-          toValue: { x: 0, y: 0 },
-          useNativeDriver: true,
-        }).start();
+        Animated.parallel([
+          Animated.spring(pan.x, { toValue: 0, useNativeDriver: true }),
+          Animated.spring(pan.y, { toValue: 0, useNativeDriver: true }),
+        ]).start(() => {
+          pan.setOffset({ x: 0, y: 0 });
+          pan.setValue({ x: 0, y: 0 });
+        });
       }
     });
-  }, [baseScale, pan, reportZoomChange]);
 
-  const animatedStyle = useMemo(() => ({
+    onZoomChange?.(nextScale > MIN_SCALE ? nextScale : 1);
+  };
+
+  const animatedStyle = {
     transform: [
       { translateX: pan.x },
       { translateY: pan.y },
-      { scale },
+      {
+        scale: Animated.multiply(
+          scale,
+          pan.y.interpolate({
+            inputRange: [0, 180],
+            outputRange: [1, 0.92],
+            extrapolate: "clamp",
+          })
+        ),
+      },
     ],
-  }), [pan.x, pan.y, scale]);
+  };
 
   return (
     <View style={[styles.container, style]} onLayout={onLayout}>
       <PinchGestureHandler
         ref={pinchRef}
-        simultaneousHandlers={pinchSimultaneousHandlers}
+        simultaneousHandlers={[panRef, doubleTapRef]}
         onGestureEvent={onPinchEvent}
         onHandlerStateChange={onPinchStateChange}
         minPointers={2}
@@ -228,20 +226,20 @@ function ZoomableMedia({
         <Animated.View style={styles.fill}>
           <PanGestureHandler
             ref={panRef}
-            simultaneousHandlers={panSimultaneousHandlers}
+            enabled={panEnabled}
+            simultaneousHandlers={[pinchRef, doubleTapRef]}
             onGestureEvent={onPanEvent}
             onHandlerStateChange={onPanStateChange}
-            enabled
             minPointers={1}
             maxPointers={2}
-            activeOffsetX={ACTIVE_OFFSET}
-            activeOffsetY={ACTIVE_OFFSET}
+            activeOffsetX={[-10, 10]}
+            activeOffsetY={[-10, 10]}
           >
             <Animated.View style={styles.fill}>
               <TapGestureHandler
                 ref={doubleTapRef}
                 numberOfTaps={2}
-                simultaneousHandlers={tapSimultaneousHandlers}
+                simultaneousHandlers={[pinchRef, panRef]}
                 onHandlerStateChange={onDoubleTapStateChange}
               >
                 <Animated.View style={[styles.content, contentStyle, animatedStyle]}>
@@ -256,8 +254,6 @@ function ZoomableMedia({
     </View>
   );
 }
-
-export default memo(ZoomableMedia);
 
 const styles = StyleSheet.create({
   container: {

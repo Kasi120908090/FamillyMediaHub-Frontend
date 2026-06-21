@@ -1,247 +1,310 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { StyleSheet, View, Text, TouchableOpacity, Animated, ActivityIndicator } from "react-native";
-import { VideoView, useVideoPlayer } from "expo-video";
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppState, Pressable, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import { VideoView, useVideoPlayer } from "expo-video";
 import { getVideoSource } from "../../utils/media";
-import CachedImage from "./CachedImage";
 
-const MAX_RETRIES = 3;
-const RETRY_DELAY = 2000;
-const __DEV_LOGS__ =
-  typeof __DEV__ !== "undefined"
-    ? __DEV__
-    : typeof process !== "undefined" && process.env?.NODE_ENV !== "production";
+const formatPlaybackTime = (seconds) => {
+  const safeSeconds = Math.max(0, Math.floor(Number(seconds || 0)));
+  const hours = Math.floor(safeSeconds / 3600);
+  const minutes = Math.floor((safeSeconds % 3600) / 60);
+  const remainingSeconds = safeSeconds % 60;
 
-const setIfChanged = (setter, nextValue) => {
-  setter((current) => (Object.is(current, nextValue) ? current : nextValue));
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`;
+  }
+
+  return `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
 };
 
 export default function VideoPlayer({
   source,
   style,
-  contentFit = "contain",
+  contentFit = "cover",
   nativeControls = true,
+  allowsFullscreen = true,
+  fullscreen,
+  fullscreenOptions,
+  surfaceType,
   loop = false,
   muted = false,
+  posterSource = null,
   shouldPlay = false,
-  surfaceType = "surfaceView",
+  initialPositionSeconds = 0,
   onFirstFrameRender,
   onPlaybackMetric,
-  posterSource,
-  ...rest
+  onPlaybackProgress,
+  onPlaybackEnd,
+  onControlsInteraction,
+  showCustomControls = true,
 }) {
-  const renderStartRef = useRef(Date.now());
-  const [errorMessage, setErrorMessage] = useState("");
-  const [hasFirstFrame, setHasFirstFrame] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
-  const [isRetrying, setIsRetrying] = useState(false);
-  const posterOpacity = useRef(new Animated.Value(1)).current;
-  const retryTimerRef = useRef(null);
-  const retryCountRef = useRef(0);
+  const playbackStartedAtRef = useRef(0);
+  const bufferingStartedAtRef = useRef(0);
+  const bufferingMsRef = useRef(0);
+  const initialSeekAppliedRef = useRef(false);
+  const playbackEndEmittedRef = useRef(false);
+  const hideControlsTimerRef = useRef(null);
+  const lastProgressRef = useRef({ currentTime: 0, duration: 0 });
   const shouldPlayRef = useRef(shouldPlay);
-  const isPlayingRef = useRef(false);
-  const firstFrameRenderedRef = useRef(false);
-  const mountedRef = useRef(true);
-  const controlledPlayerRef = useRef(null);
-
+  const resolvedFullscreenOptions = fullscreenOptions ?? { enable: fullscreen ?? allowsFullscreen };
   const videoSource = useMemo(() => getVideoSource(source), [source]);
-  const videoUri = videoSource?.uri;
-
-  if (__DEV_LOGS__) {
-    console.log("VideoPlayer Render", {
-      videoUri,
-      shouldPlay,
-      retryCount,
-      hasFirstFrame,
-      isRetrying,
-    });
-  }
-  
-  const player = useVideoPlayer(videoSource, (p) => {
-    p.loop = loop;
-    p.muted = muted;
+  const player = useVideoPlayer(videoSource, (videoPlayer) => {
+    console.log("[PLAYER_CREATED]");
+    videoPlayer.loop = loop;
+    videoPlayer.muted = muted;
+    videoPlayer.bufferOptions = {
+      preferredForwardBufferDuration: 3,
+      minBufferForPlayback: 1,
+      waitsToMinimizeStalling: false,
+    };
+    videoPlayer.timeUpdateEventInterval = 1;
   });
 
-  // Sync reactive props with the player instance
-  useEffect(() => {
-    if (player) {
-      player.loop = loop;
-      player.muted = muted;
-    }
-  }, [player, loop, muted]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-
-    return () => {
-      mountedRef.current = false;
-      if (retryTimerRef.current) {
-        clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
-      posterOpacity.stopAnimation();
-    };
-  }, [posterOpacity]);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
 
   useEffect(() => {
     shouldPlayRef.current = shouldPlay;
   }, [shouldPlay]);
 
   useEffect(() => {
-    retryCountRef.current = retryCount;
-  }, [retryCount]);
-
-  const clearRetryTimer = useCallback(() => {
-    if (retryTimerRef.current) {
-      clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    }
-  }, []);
-
-  const scheduleRetry = useCallback((targetPlayer) => {
-    if (retryTimerRef.current || retryCountRef.current >= MAX_RETRIES) {
-      return;
+    if (!videoSource?.uri) {
+      return undefined;
     }
 
-    retryTimerRef.current = setTimeout(() => {
-      retryTimerRef.current = null;
+    let cancelled = false;
+    const headers = videoSource.headers || {};
 
-      if (!mountedRef.current || !shouldPlayRef.current || retryCountRef.current >= MAX_RETRIES) {
-        return;
-      }
+    console.log("[VIDEO_URL]", videoSource.uri);
+    console.log("[PLAYER_SOURCE_SET]", {
+      uri: videoSource.uri,
+      contentType: videoSource.contentType,
+      hasHeaders: Boolean(Object.keys(headers).length),
+    });
 
-      const nextRetryCount = retryCountRef.current + 1;
-      retryCountRef.current = nextRetryCount;
-      setIfChanged(setRetryCount, nextRetryCount);
-
-      try {
-        targetPlayer.replay();
-        isPlayingRef.current = true;
-      } catch (error) {
-        console.warn("[VideoPlayer] Retry replay error:", error?.message || error);
-      }
-    }, RETRY_DELAY);
-  }, []);
-
-  useEffect(() => {
-    if (!player) return;
-
-    const subscription = player.addListener(
-      "statusChange",
-      ({ status: newStatus }) => {
-        if (__DEV_LOGS__) {
-          console.log("Status:", newStatus);
-          console.log("retryCount:", retryCountRef.current);
+    fetch(videoSource.uri, {
+      method: "GET",
+      headers: {
+        ...headers,
+        Range: "bytes=0-1",
+      },
+    })
+      .then((response) => {
+        if (cancelled) return;
+        console.log("[RANGE_HEADERS]", {
+          status: response.status,
+          acceptRanges: response.headers.get("accept-ranges"),
+          contentRange: response.headers.get("content-range"),
+          contentLength: response.headers.get("content-length"),
+          contentType: response.headers.get("content-type"),
+        });
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          console.log("[RANGE_HEADERS]", { error: error?.message || String(error) });
         }
-
-        if (newStatus === "error") {
-          if (retryCountRef.current < MAX_RETRIES) {
-            setIfChanged(setIsRetrying, true);
-            setErrorMessage((current) => {
-              const next = `Connection dropped. Retrying (${retryCountRef.current + 1}/${MAX_RETRIES})...`;
-              return current === next ? current : next;
-            });
-            scheduleRetry(player);
-          } else {
-            clearRetryTimer();
-            setIfChanged(setIsRetrying, false);
-            setIfChanged(setErrorMessage, "Video unavailable. Please check your connection.");
-          }
-        } else if (newStatus === "readyToPlay") {
-          clearRetryTimer();
-          retryCountRef.current = 0;
-          setIfChanged(setIsRetrying, false);
-          setIfChanged(setRetryCount, 0);
-          setIfChanged(setErrorMessage, "");
-        }
-      }
-    );
+      });
 
     return () => {
-      subscription.remove();
+      cancelled = true;
     };
-  }, [clearRetryTimer, player, scheduleRetry]);
-
-  const handleFirstFrame = useCallback(() => {
-    if (firstFrameRenderedRef.current) {
-      return;
-    }
-
-    firstFrameRenderedRef.current = true;
-    setIfChanged(setHasFirstFrame, true);
-    setIfChanged(setErrorMessage, "");
-
-    Animated.timing(posterOpacity, {
-      toValue: 0,
-      duration: 350,
-      useNativeDriver: true,
-    }).start();
-
-    const startupMs = Date.now() - renderStartRef.current;
-    onFirstFrameRender?.();
-    onPlaybackMetric?.({
-      bufferingMs: 0,
-      startupMs,
-    });
-  }, [onFirstFrameRender, onPlaybackMetric, posterOpacity]);
+  }, [videoSource?.contentType, videoSource?.headers, videoSource?.uri]);
 
   useEffect(() => {
-    renderStartRef.current = Date.now();
-    firstFrameRenderedRef.current = false;
-    retryCountRef.current = 0;
-    isPlayingRef.current = false;
-    clearRetryTimer();
-    setIfChanged(setHasFirstFrame, false);
-    setIfChanged(setRetryCount, 0);
-    setIfChanged(setIsRetrying, false);
-    setIfChanged(setErrorMessage, "");
-    posterOpacity.setValue(1);
-  }, [clearRetryTimer, posterOpacity, videoUri]);
+    return () => {
+      try {
+        player.pause();
+      } catch {
+        // Ignore player teardown races.
+      }
+      console.log("[PLAYER_DESTROYED]");
+    };
+  }, [player]);
 
   useEffect(() => {
-    if (!player) {
-      return;
-    }
+    initialSeekAppliedRef.current = false;
+    playbackEndEmittedRef.current = false;
+    lastProgressRef.current = { currentTime: 0, duration: 0 };
+    setCurrentTime(0);
+    setDuration(0);
+    setControlsVisible(true);
+  }, [videoSource?.uri, initialPositionSeconds]);
 
-    if (controlledPlayerRef.current !== player) {
-      controlledPlayerRef.current = player;
-      isPlayingRef.current = false;
-    }
+  const applyInitialSeek = useCallback(() => {
+    const seekSeconds = Number(initialPositionSeconds || 0);
+    if (initialSeekAppliedRef.current) return;
 
-    if (shouldPlay === isPlayingRef.current) {
+    if (seekSeconds <= 0) {
+      initialSeekAppliedRef.current = true;
       return;
     }
 
     try {
-      if (shouldPlay) {
-        player.play();
-      } else {
-        player.pause();
-      }
-      isPlayingRef.current = shouldPlay;
+      player.currentTime = seekSeconds;
+      setCurrentTime(seekSeconds);
+      initialSeekAppliedRef.current = true;
+      console.log("[VideoPlayer] Applied resume seek", { seekSeconds });
     } catch (error) {
-      console.warn("[VideoPlayer] Playback control error:", error?.message || error);
+      initialSeekAppliedRef.current = true;
+      console.log("[VideoPlayer] Resume seek failed", error?.message || error);
     }
-  }, [player, shouldPlay]);
+  }, [initialPositionSeconds, player]);
 
   useEffect(() => {
-    return () => {
+    player.loop = loop;
+    player.muted = muted;
+
+    if (shouldPlay && videoSource) {
+      playbackStartedAtRef.current = Date.now();
+      bufferingStartedAtRef.current = Date.now();
+      bufferingMsRef.current = 0;
+
       try {
-        player?.pause?.();
-        isPlayingRef.current = false;
+        applyInitialSeek();
+        player.play();
       } catch (error) {
-        console.warn("[VideoPlayer] Cleanup pause error:", error?.message || error);
+        console.log("[VideoPlayer] Initial play() error:", error?.message);
       }
+      return undefined;
+    }
+
+    player.pause();
+    return undefined;
+  }, [applyInitialSeek, loop, muted, player, shouldPlay, videoSource]);
+
+  useEffect(() => {
+    setErrorMessage("");
+    setIsPlaying(Boolean(player.playing));
+    setCurrentTime(Number(player.currentTime || 0));
+    setDuration(Number(player.duration || 0));
+
+    const playingSubscription = player.addListener?.("playingChange", ({ isPlaying: nextIsPlaying }) => {
+      setIsPlaying(Boolean(nextIsPlaying));
+    });
+
+    const timeSubscription = player.addListener?.("timeUpdate", ({ currentTime: nextCurrentTime }) => {
+      const nextDuration = Number(player.duration || 0);
+      const nextProgress = {
+        currentTime: Number(nextCurrentTime || 0),
+        duration: nextDuration,
+      };
+      lastProgressRef.current = nextProgress;
+      setCurrentTime(nextProgress.currentTime);
+      setDuration(nextDuration);
+      onPlaybackProgress?.(nextProgress);
+
+      if (
+        !playbackEndEmittedRef.current &&
+        nextDuration > 0 &&
+        nextProgress.currentTime > 0 &&
+        nextDuration - nextProgress.currentTime <= 1.5
+      ) {
+        playbackEndEmittedRef.current = true;
+        onPlaybackEnd?.(nextProgress);
+      }
+    });
+
+    const statusSubscription = player.addListener?.("statusChange", ({ status, error }) => {
+      if (status === "readyToPlay") {
+        console.log("[PLAYER_READY]", { duration: player.duration });
+        applyInitialSeek();
+        if (bufferingStartedAtRef.current) {
+          bufferingMsRef.current += Date.now() - bufferingStartedAtRef.current;
+          bufferingStartedAtRef.current = 0;
+        }
+        onPlaybackMetric?.({
+          type: "readyToPlay",
+          bufferingMs: bufferingMsRef.current,
+          startupMs: playbackStartedAtRef.current ? Date.now() - playbackStartedAtRef.current : 0,
+        });
+        if (shouldPlayRef.current) {
+          player.play();
+        }
+      }
+
+      if (status === "loading" && !bufferingStartedAtRef.current) {
+        bufferingStartedAtRef.current = Date.now();
+      }
+
+      if (status === "error") {
+        console.log("[PLAYER_ERROR]", error?.message || error);
+        setErrorMessage(error?.message || "Unable to play this video.");
+      }
+    });
+
+    return () => {
+      onPlaybackProgress?.(lastProgressRef.current);
+      playingSubscription?.remove?.();
+      timeSubscription?.remove?.();
+      statusSubscription?.remove?.();
     };
+  }, [applyInitialSeek, onPlaybackEnd, onPlaybackMetric, onPlaybackProgress, player]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState !== "active") {
+        try {
+          player.pause();
+        } catch {
+          // Ignore app-state player races.
+        }
+      }
+    });
+
+    return () => subscription.remove?.();
   }, [player]);
 
-  if (!videoSource?.uri) {
-    return (
-      <View style={[styles.fallback, style, { backgroundColor: '#000', justifyContent: 'center', alignItems: 'center' }]}>
-        <Ionicons name="alert-circle" size={40} color="#FCA5A5" />
-        <Text style={styles.errorText}>Video unavailable</Text>
-      </View>
-    );
+  useEffect(() => {
+    if (!showCustomControls) {
+      return undefined;
+    }
+
+    clearTimeout(hideControlsTimerRef.current);
+    if (controlsVisible && isPlaying) {
+      hideControlsTimerRef.current = setTimeout(() => setControlsVisible(false), 3000);
+    }
+
+    return () => clearTimeout(hideControlsTimerRef.current);
+  }, [controlsVisible, isPlaying, showCustomControls]);
+
+  const toggleControls = useCallback(() => {
+    if (!showCustomControls) return;
+    onControlsInteraction?.();
+    setControlsVisible((visible) => !visible);
+  }, [onControlsInteraction, showCustomControls]);
+
+  const togglePlayback = useCallback(() => {
+    onControlsInteraction?.();
+    try {
+      if (player.playing) {
+        player.pause();
+        setControlsVisible(true);
+      } else {
+        player.play();
+      }
+    } catch (error) {
+      console.log("[VideoPlayer] Toggle playback failed", error?.message || error);
+    }
+  }, [onControlsInteraction, player]);
+
+  const seekBy = useCallback((seconds) => {
+    onControlsInteraction?.();
+    try {
+      const maxDuration = Number(player.duration || 0) || Number.MAX_SAFE_INTEGER;
+      const nextTime = Math.max(0, Math.min(maxDuration, Number(player.currentTime || 0) + seconds));
+      player.currentTime = nextTime;
+      setCurrentTime(nextTime);
+      setControlsVisible(true);
+    } catch (error) {
+      console.log("[VideoPlayer] Seek failed", error?.message || error);
+    }
+  }, [onControlsInteraction, player]);
+
+  if (!videoSource) {
+    return <View style={[styles.fallback, style]} />;
   }
 
   return (
@@ -249,66 +312,48 @@ export default function VideoPlayer({
       <VideoView
         player={player}
         style={styles.video}
-        nativeControls={nativeControls}
         contentFit={contentFit}
-        surfaceType={surfaceType}
+        nativeControls={nativeControls && !showCustomControls}
         posterSource={posterSource}
-        onFirstFrameRender={handleFirstFrame}
-        {...rest}
+        fullscreenOptions={resolvedFullscreenOptions}
+        surfaceType={surfaceType}
+        allowsPictureInPicture
+        startsPictureInPictureAutomatically={false}
+        useExoShutter={false}
+        onFirstFrameRender={onFirstFrameRender}
       />
 
-      {posterSource && (
-        <Animated.View 
-          style={[StyleSheet.absoluteFill, { opacity: posterOpacity }]} 
-          pointerEvents="none"
-        >
-          <CachedImage 
-            source={posterSource} 
-            style={styles.video} 
-            contentFit={contentFit}
-            transition={0} 
-          />
-        </Animated.View>
-      )}
+      {showCustomControls ? <Pressable style={styles.tapLayer} onPress={toggleControls} /> : null}
 
-      {(!hasFirstFrame || isRetrying) && !errorMessage && (
-        <View style={styles.loaderOverlay}>
-          <ActivityIndicator size="large" color="#fff" />
-          {isRetrying && (
-            <Text style={styles.retryStatusText}>Reconnecting...</Text>
-          )}
+      {showCustomControls && controlsVisible ? (
+        <View style={styles.controlsOverlay} pointerEvents="box-none">
+          <View style={styles.controlsRow}>
+            <TouchableOpacity onPress={() => seekBy(-10)} style={styles.sideControlButton} activeOpacity={0.85}>
+              <Ionicons name="play-back" size={30} color="#fff" />
+              <Text style={styles.seekText}>10s</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={togglePlayback} style={styles.controlButton} activeOpacity={0.85}>
+              <Ionicons name={isPlaying ? "pause" : "play"} size={42} color="#fff" />
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => seekBy(10)} style={styles.sideControlButton} activeOpacity={0.85}>
+              <Ionicons name="play-forward" size={30} color="#fff" />
+              <Text style={styles.seekText}>10s</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={styles.timeRow}>
+            <Text style={styles.timeText}>{formatPlaybackTime(currentTime)}</Text>
+            <View style={styles.progressTrack}>
+              <View style={[styles.progressFill, { width: `${duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0}%` }]} />
+            </View>
+            <Text style={styles.timeText}>{formatPlaybackTime(duration)}</Text>
+          </View>
         </View>
-      )}
+      ) : null}
 
       {errorMessage ? (
-        <TouchableOpacity 
-          style={styles.errorOverlay} 
-          onPress={() => {
-            clearRetryTimer();
-            retryCountRef.current = 0;
-            setIfChanged(setRetryCount, 0);
-            setIfChanged(setIsRetrying, true);
-            try {
-              player.replay();
-              isPlayingRef.current = true;
-            } catch (error) {
-              console.warn("[VideoPlayer] Manual retry error:", error?.message || error);
-            }
-          }}
-          disabled={isRetrying}
-        >
-          <Ionicons 
-            name={isRetrying ? "sync" : "alert-circle"} 
-            size={40} 
-            color={isRetrying ? "#fff" : "#FCA5A5"} 
-          />
+        <View style={styles.errorOverlay}>
           <Text style={styles.errorText}>{errorMessage}</Text>
-          {!isRetrying && (
-            <View style={styles.retryBadge}>
-              <Text style={styles.retryText}>Tap to Retry</Text>
-            </View>
-          )}
-        </TouchableOpacity>
+        </View>
       ) : null}
     </View>
   );
@@ -323,67 +368,86 @@ const styles = StyleSheet.create({
   video: {
     width: "100%",
     height: "100%",
-    backgroundColor: "#000",
   },
   fallback: {
-    width: "100%",
+    backgroundColor: "#DBEAFE",
+  },
+  tapLayer: {
+    ...StyleSheet.absoluteFillObject,
+  },
+  controlsOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(0,0,0,0.24)",
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: 24,
+  },
+  controlsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 28,
+  },
+  controlButton: {
+    backgroundColor: "rgba(0,0,0,0.58)",
+    width: 74,
+    height: 74,
+    borderRadius: 37,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  sideControlButton: {
+    backgroundColor: "rgba(0,0,0,0.52)",
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  seekText: {
+    color: "#fff",
+    fontSize: 11,
+    fontWeight: "800",
+    marginTop: -3,
+  },
+  timeRow: {
+    position: "absolute",
+    left: 20,
+    right: 20,
+    bottom: 118,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  timeText: {
+    color: "#fff",
+    fontSize: 12,
+    fontWeight: "700",
+    minWidth: 42,
+    textAlign: "center",
+  },
+  progressTrack: {
+    flex: 1,
+    height: 4,
+    borderRadius: 2,
+    overflow: "hidden",
+    backgroundColor: "rgba(255,255,255,0.35)",
+  },
+  progressFill: {
     height: "100%",
-    backgroundColor: "#000",
+    borderRadius: 2,
+    backgroundColor: "#FFFFFF",
   },
   errorOverlay: {
     ...StyleSheet.absoluteFillObject,
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
-    backgroundColor: "rgba(0,0,0,0.7)",
-  },
-  loaderOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-    backgroundColor: "rgba(0,0,0,0.18)",
+    backgroundColor: "#000",
   },
   errorText: {
     color: "#fff",
     fontSize: 14,
     textAlign: "center",
-    marginTop: 10,
-  },
-  retryStatusText: {
-    color: "#fff",
-    fontSize: 13,
-    fontWeight: "600",
-    textAlign: "center",
-  },
-  retryBadge: {
-    marginTop: 14,
-    minHeight: 34,
-    paddingHorizontal: 14,
-    borderRadius: 17,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(255,255,255,0.18)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.28)",
-  },
-  retryText: {
-    color: "#fff",
-    fontSize: 13,
-    fontWeight: "700",
-  },
-  controlsOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.2)",
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  controlButton: {
-    backgroundColor: "rgba(0,0,0,0.5)",
-    width: 70,
-    height: 70,
-    borderRadius: 35,
-    justifyContent: "center",
-    alignItems: "center",
   },
 });

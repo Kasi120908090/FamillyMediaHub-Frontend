@@ -1,4 +1,5 @@
-import { resolveMediaUri } from "../services/api";
+﻿import { resolveMediaUri } from "../services/api";
+import { ENDPOINTS } from "../config/endpoints";
 import { Image } from "expo-image";
 
 const firstValue = (...values) => values.find((value) => Boolean(value));
@@ -12,12 +13,68 @@ export const getMediaUri = (item) =>
     item?.file_path
   );
 
-export const mediaRequiresAuth = (item) =>
-  Boolean(
-    item?.requires_auth ||
-      item?.source_table === "backup_files" ||
-      String(item?.file_path || "").startsWith("/backup/file/")
+export const getMediaItemId = (item) =>
+  item?.id ?? item?.media_id ?? item?.mediaId ?? item?.digital_file_id ?? item?.digitalFileId ?? null;
+
+export const isVideoMedia = (item) => {
+  const category = String(item?.category || item?.type || "").toLowerCase();
+  const contentType = String(item?.content_type || item?.contentType || item?.file_type || "").toLowerCase();
+  const name = String(item?.original_file_name || item?.stored_file_name || item?.file_path || "").toLowerCase();
+
+  return (
+    category === "videos" ||
+    category === "video" ||
+    contentType.startsWith("video/") ||
+    /\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i.test(name)
   );
+};
+
+export const getVideoStreamUri = (item) => {
+  const mediaId = getMediaItemId(item);
+
+  if (mediaId && isVideoMedia(item) && !isBackupMedia(item)) {
+    return resolveMediaUri(ENDPOINTS.media.videoStream(mediaId));
+  }
+
+  return getMediaUri(item);
+};
+
+export const getVideoStreamSource = (item, token) => {
+  const uri = getVideoStreamUri(item);
+
+  if (!uri) {
+    return null;
+  }
+
+  const source = {
+    uri,
+    contentType: "progressive",
+  };
+
+  if (token) {
+    source.headers = {
+      Authorization: `Bearer ${token}`,
+    };
+  }
+
+  return source;
+};
+
+export const isBackupMedia = (item) =>
+  Boolean(
+    item?.source_table === "backup_files" ||
+      item?.source_table === "backup" ||
+      item?.source === "backup" ||
+      item?.backup_id ||
+      item?.backup_file_path ||
+      String(item?.file_path || "").includes("/backup/") ||
+      String(item?.uri || "").includes("/backup/") ||
+      String(item?.url || "").includes("/backup/") ||
+      String(item?.download_url || "").includes("/backup/")
+  );
+
+export const mediaRequiresAuth = (item) =>
+  Boolean(item?.requires_auth || isBackupMedia(item));
 
 export const getMediaSource = (item, token, uriOverride) => {
   const uri = uriOverride || getMediaUri(item);
@@ -117,7 +174,16 @@ export const getVideoThumbnailUri = (item) => {
     item?.metadata?.video?.thumbnail_path
   );
 
-  return thumbnailPath ? resolveMediaUri(thumbnailPath) : null;
+  if (thumbnailPath) {
+    return resolveMediaUri(thumbnailPath);
+  }
+
+  const mediaId = getMediaItemId(item);
+  if (mediaId && isVideoMedia(item) && !isBackupMedia(item)) {
+    return resolveMediaUri(ENDPOINTS.media.videoThumbnail(mediaId));
+  }
+
+  return null;
 };
 
 export const getVideoThumbnailSource = (item, token) => {
@@ -127,7 +193,7 @@ export const getVideoThumbnailSource = (item, token) => {
   }
 
   const source = { uri };
-  if (token && mediaRequiresAuth(item)) {
+  if (token && (mediaRequiresAuth(item) || isVideoMedia(item))) {
     source.headers = { Authorization: `Bearer ${token}` };
   }
   return source;

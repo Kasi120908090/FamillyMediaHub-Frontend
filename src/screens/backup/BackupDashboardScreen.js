@@ -10,12 +10,18 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
+import VideoThumbnail from "../../components/media/VideoThumbnail";
 import { getMediaUri } from "../../utils/media";
 import { useAuth } from "../../hooks/useAuth";
 import { useProfile } from "../../context/ProfileContext";
 import { backupService } from "../../services/backupService";
+import { BackupQueueManager } from "../../services/backup";
 
 const formatBytes = (bytes = 0) => {
+  if (bytes === null || bytes === undefined) {
+    return "Unknown size";
+  }
+
   const value = Number(bytes || 0);
 
   if (!value) {
@@ -94,6 +100,7 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
   const [snapshot, setSnapshot] = useState({ items: [], meta: {}, storageType: "pending" });
   const [backupItems, setBackupItems] = useState([]);
   const [serverOnline, setServerOnline] = useState(null);
+  const queueManager = useMemo(() => new BackupQueueManager(), []);
 
   const refreshBackupState = useCallback(async () => {
     const nextSnapshot = await backupService.getQueueSnapshot();
@@ -200,6 +207,28 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
   }, [backupItems, snapshot.items]);
 
   const recentItems = useMemo(() => unifiedItems.slice(0, 6), [unifiedItems]);
+  const activeQueueItems = useMemo(
+    () =>
+      (snapshot.items || [])
+        .filter((item) => ["PENDING", "UPLOADING", "FAILED", "PAUSED"].includes(String(item.status || "").toUpperCase()))
+        .slice(0, 8),
+    [snapshot.items]
+  );
+
+  const handleQueueAction = useCallback(
+    async (action, item) => {
+      if (action === "pause") {
+        await queueManager.pause(item.id);
+      } else if (action === "resume" || action === "retry") {
+        await queueManager.resume(item.id);
+      } else if (action === "cancel") {
+        await queueManager.cancel(item.id);
+      }
+
+      await refreshBackupState().catch(() => {});
+    },
+    [queueManager, refreshBackupState]
+  );
 
   return (
     <View style={styles.container}>
@@ -294,7 +323,20 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
               return (
                 <View key={item.id || item.file_name || index} style={styles.recentCard}>
                   <View style={styles.previewBox}>
-                    {(kind === "photo" || kind === "video") && previewSource ? (
+                    {kind === "video" ? (
+                      <>
+                        <VideoThumbnail
+                          item={item}
+                          style={[styles.previewImage, isProcessing && { opacity: 0.6 }]}
+                          small
+                        />
+                        {isProcessing && (
+                          <View style={styles.processingBadge}>
+                            <Text style={styles.processingText}>Processing</Text>
+                          </View>
+                        )}
+                      </>
+                    ) : kind === "photo" && previewSource ? (
                       <>
                         <Image
                           source={previewSource}
@@ -337,6 +379,25 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
           <StatusRow icon="checkmark-circle-outline" title="Complete" value={`${stats.queue.complete} files`} />
           <StatusRow icon="alert-circle-outline" title="Failed" value={`${stats.queue.failed} files`} danger={stats.queue.failed > 0} />
         </View>
+
+        <SectionHeader title="Upload Queue" action={`${activeQueueItems.length} active`} />
+        {activeQueueItems.length ? (
+          <View style={styles.uploadQueueList}>
+            {activeQueueItems.map((item) => (
+              <UploadQueueCard
+                key={item.id}
+                item={item}
+                onAction={handleQueueAction}
+              />
+            ))}
+          </View>
+        ) : (
+          <View style={styles.emptyCard}>
+            <Ionicons name="checkmark-done-circle-outline" size={28} color="#22C55E" />
+            <Text style={styles.emptyTitle}>Sync complete</Text>
+            <Text style={styles.emptyText}>New photos, videos and selected files will appear here while uploading.</Text>
+          </View>
+        )}
 
         <Text style={[styles.sectionTitle, styles.breakdownTitle]}>Storage Breakdown</Text>
         <View style={styles.breakdownTrack}>
@@ -413,6 +474,70 @@ const LegendDot = ({ color, label, value }) => (
     <Text style={styles.legendValue}>{value}</Text>
   </View>
 );
+
+const getQueueProgress = (item) => {
+  const total = Number(item.file_size || 0);
+  const done = Number(item.bytes_received || 0);
+  return total ? Math.min(100, Math.round((done / total) * 100)) : null;
+};
+
+const formatSpeed = (bps = 0) => {
+  const value = Number(bps || 0);
+  if (!value) return "Waiting";
+  if (value < 1024 * 1024) return `${Math.max(1, Math.round(value / 1024))} KB/s`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB/s`;
+};
+
+const UploadQueueCard = ({ item, onAction }) => {
+  const kind = getFileKind(item);
+  const status = String(item.status || "PENDING").toUpperCase();
+  const progress = getQueueProgress(item);
+  const isUploading = status === "UPLOADING";
+  const isPaused = status === "PAUSED";
+  const isFailed = status === "FAILED";
+
+  return (
+    <View style={styles.uploadCard}>
+      <View style={styles.uploadThumb}>
+        {kind === "video" ? (
+          <VideoThumbnail item={item} style={styles.uploadThumbMedia} small />
+        ) : (
+          <Ionicons name={fileIcon[kind]} size={22} color="#5B3FFF" />
+        )}
+      </View>
+      <View style={styles.uploadBody}>
+        <View style={styles.uploadTitleRow}>
+          <Text style={styles.uploadName} numberOfLines={1}>{item.file_name || "Backup file"}</Text>
+          <View style={[styles.statusChip, isFailed && styles.statusChipFailed, isPaused && styles.statusChipPaused]}>
+            <Text style={[styles.statusChipText, isFailed && styles.statusChipTextFailed]}>
+              {isFailed ? "Failed" : isPaused ? "Paused" : isUploading ? "Uploading" : "Scanning"}
+            </Text>
+          </View>
+        </View>
+        <Text style={styles.uploadMeta} numberOfLines={1}>
+          {formatBytes(item.file_size)} - {progress === null ? "Size unknown" : `${progress}%`} - {formatSpeed(item.upload_speed_bps)}
+        </Text>
+        <View style={styles.uploadProgressTrack}>
+          <View style={[styles.uploadProgressFill, { width: `${progress ?? 8}%` }]} />
+        </View>
+        <View style={styles.uploadActions}>
+          {isFailed ? (
+            <TouchableOpacity style={styles.iconAction} onPress={() => onAction("retry", item)}>
+              <Ionicons name="refresh" size={15} color="#5B3FFF" />
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity style={styles.iconAction} onPress={() => onAction(isPaused ? "resume" : "pause", item)}>
+              <Ionicons name={isPaused ? "play" : "pause"} size={15} color="#5B3FFF" />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity style={styles.iconAction} onPress={() => onAction("cancel", item)}>
+            <Ionicons name="close" size={16} color="#EF4444" />
+          </TouchableOpacity>
+        </View>
+      </View>
+    </View>
+  );
+};
 
 const styles = StyleSheet.create({
   container: {
@@ -664,6 +789,101 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#F0EEF8",
     overflow: "hidden",
+  },
+  uploadQueueList: {
+    marginHorizontal: 18,
+    marginBottom: 18,
+    gap: 10,
+  },
+  uploadCard: {
+    padding: 12,
+    borderRadius: 8,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#F0EEF8",
+    flexDirection: "row",
+    gap: 10,
+  },
+  uploadThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: 8,
+    backgroundColor: "#F4F0FF",
+    alignItems: "center",
+    justifyContent: "center",
+    overflow: "hidden",
+  },
+  uploadThumbMedia: {
+    width: "100%",
+    height: "100%",
+  },
+  uploadBody: {
+    flex: 1,
+  },
+  uploadTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  uploadName: {
+    flex: 1,
+    color: "#111827",
+    fontSize: 11,
+    fontWeight: "900",
+  },
+  statusChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: "#EEF2FF",
+  },
+  statusChipFailed: {
+    backgroundColor: "#FEE2E2",
+  },
+  statusChipPaused: {
+    backgroundColor: "#F3F4F6",
+  },
+  statusChipText: {
+    color: "#5B3FFF",
+    fontSize: 8,
+    fontWeight: "900",
+    textTransform: "uppercase",
+  },
+  statusChipTextFailed: {
+    color: "#DC2626",
+  },
+  uploadMeta: {
+    marginTop: 4,
+    color: "#64748B",
+    fontSize: 9,
+    fontWeight: "700",
+  },
+  uploadProgressTrack: {
+    marginTop: 7,
+    height: 5,
+    borderRadius: 999,
+    backgroundColor: "#E5E7EB",
+    overflow: "hidden",
+  },
+  uploadProgressFill: {
+    height: "100%",
+    borderRadius: 999,
+    backgroundColor: "#5B3FFF",
+  },
+  uploadActions: {
+    marginTop: 8,
+    flexDirection: "row",
+    gap: 8,
+  },
+  iconAction: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    backgroundColor: "#F8FAFC",
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#EEF2F7",
   },
   folderRow: {
     minHeight: 45,

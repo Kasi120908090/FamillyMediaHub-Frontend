@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Modal,
@@ -13,11 +13,29 @@ import CachedImage from "./CachedImage";
 import VideoPlayer from "./VideoPlayer";
 import ZoomableMedia from "./ZoomableMedia";
 import useCachedVideoUri from "../../utils/videoCache";
+import { getVideoStreamSource } from "../../utils/media";
+import {
+  clearVideoProgress,
+  getVideoProgressVideoKey,
+  loadVideoProgress,
+  saveVideoProgress,
+  shouldOfferResume,
+} from "../../utils/videoProgress";
+import { ContinueWatchingModal } from "../modals";
+
+const PROGRESS_SAVE_INTERVAL_MS = 5000;
+
+const setIfChanged = (setter, nextValue) => {
+  setter((current) => (Object.is(current, nextValue) ? current : nextValue));
+};
 
 export default function VideoFullScreenViewer({
   visible,
   sourceUri,
   thumbnailUri,
+  mediaItem = null,
+  authToken = "",
+  progressOwner = null,
   canDelete = false,
   onClose,
   onDelete,
@@ -25,65 +43,186 @@ export default function VideoFullScreenViewer({
 }) {
   const openedAtRef = useRef(0);
   const firstFrameLoggedRef = useRef(false);
+  const sourceUriRef = useRef(sourceUri);
+  const playbackUriRef = useRef(null);
+  const cacheMetricRef = useRef(null);
+  const onFirstFrameRef = useRef(onFirstFrame);
+  const lastSavedAtRef = useRef(0);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [showCover, setShowCover] = useState(false);
+  const [savedProgress, setSavedProgress] = useState(null);
+  const [resumeChoice, setResumeChoice] = useState(null);
+  const [progressLoading, setProgressLoading] = useState(false);
+  const progressItem = mediaItem || sourceUri;
+  const currentMediaId = getVideoProgressVideoKey(progressItem);
+  const thumbnailSource = useMemo(() => {
+    if (!thumbnailUri) {
+      return null;
+    }
+
+    if (typeof thumbnailUri === "object") {
+      return thumbnailUri;
+    }
+
+    return { uri: thumbnailUri };
+  }, [thumbnailUri]);
+  const streamSource = useMemo(() => {
+    if (mediaItem) {
+      return getVideoStreamSource(mediaItem, authToken);
+    }
+    return sourceUri ? { uri: sourceUri } : null;
+  }, [authToken, mediaItem, sourceUri]);
   const { uri: playbackUri, loading: cacheLoading, metric: cacheMetric } = useCachedVideoUri(
-    visible ? sourceUri : null
+    visible ? streamSource?.uri : null,
+    { cacheRemote: false }
   );
+  const playbackSource = useMemo(() => {
+    if (!streamSource) return null;
+    return {
+      ...streamSource,
+      uri: playbackUri || streamSource.uri,
+    };
+  }, [playbackUri, streamSource]);
 
   useEffect(() => {
-    if (!visible || !sourceUri) {
+    sourceUriRef.current = sourceUri;
+    playbackUriRef.current = playbackUri;
+    cacheMetricRef.current = cacheMetric;
+    onFirstFrameRef.current = onFirstFrame;
+  }, [cacheMetric, onFirstFrame, playbackUri, sourceUri]);
+
+  useEffect(() => {
+    if (!visible || !streamSource?.uri) {
       openedAtRef.current = 0;
       firstFrameLoggedRef.current = false;
-      setHasFirstFrame(false);
-      setShowCover(false);
+      lastSavedAtRef.current = 0;
+      setIfChanged(setHasFirstFrame, false);
+      setIfChanged(setShowCover, false);
+      setSavedProgress(null);
+      setResumeChoice(null);
+      setProgressLoading(false);
       return undefined;
     }
 
     openedAtRef.current = Date.now();
     firstFrameLoggedRef.current = false;
-    setHasFirstFrame(false);
-    setShowCover(true);
+    lastSavedAtRef.current = 0;
+    setIfChanged(setHasFirstFrame, false);
+    setIfChanged(setShowCover, true);
+    setSavedProgress(null);
+    setResumeChoice(null);
+    setProgressLoading(true);
+
+    let cancelled = false;
+    loadVideoProgress(progressOwner, progressItem, { token: authToken }).then((progress) => {
+      if (cancelled) return;
+      console.log("[VideoFullScreenViewer] Video resume progress loaded", {
+        hasProgress: Boolean(progress),
+        positionSeconds: progress?.positionSeconds,
+        durationSeconds: progress?.durationSeconds,
+      });
+      setSavedProgress(progress);
+      setResumeChoice(progress ? null : "beginning");
+      setProgressLoading(false);
+    });
 
     const coverTimer = setTimeout(() => {
-      setShowCover(false);
+      setIfChanged(setShowCover, false);
     }, 1200);
 
-    return () => clearTimeout(coverTimer);
-  }, [sourceUri, visible]);
-
-  useEffect(() => {
-    console.log("========== DIAGNOSTIC: VideoFullScreenViewer ==========");
-    console.log("SOURCE URI:", sourceUri);
-    console.log("PLAYBACK URI:", playbackUri);
-    console.log("CACHE LOADING:", cacheLoading);
-    console.log("VISIBLE:", visible);
-    console.log("CACHE METRIC:", cacheMetric);
-    console.log("shouldPlay will be:", visible && !cacheLoading);
-    console.log("=========================================================");
-  }, [playbackUri, cacheLoading, visible, sourceUri, cacheMetric]);
+    return () => {
+      cancelled = true;
+      clearTimeout(coverTimer);
+    };
+  }, [authToken, progressItem, progressOwner, streamSource?.uri, visible]);
 
   const handleFirstFrame = useCallback(() => {
-    setHasFirstFrame(true);
-    setShowCover(false);
+    setIfChanged(setHasFirstFrame, true);
+    setIfChanged(setShowCover, false);
 
     if (!firstFrameLoggedRef.current) {
       firstFrameLoggedRef.current = true;
       const timeToFirstFrameMs = openedAtRef.current ? Date.now() - openedAtRef.current : 0;
+      const currentCacheMetric = cacheMetricRef.current;
       console.log("[VideoPerf]", {
-        sourceUri,
-        playbackUri,
+        sourceUri: sourceUriRef.current,
+        playbackUri: playbackUriRef.current,
         timeToFirstFrameMs,
-        cacheHit: cacheMetric?.cacheHit,
-        downloadMs: cacheMetric?.downloadMs || 0,
-        cacheHitRate: cacheMetric?.cacheHitRate,
+        cacheHit: currentCacheMetric?.cacheHit,
+        downloadMs: currentCacheMetric?.downloadMs || 0,
+        cacheHitRate: currentCacheMetric?.cacheHitRate,
       });
-      onFirstFrame?.({
+      onFirstFrameRef.current?.({
         timeToFirstFrameMs,
-        cacheMetric,
+        cacheMetric: currentCacheMetric,
       });
     }
-  }, [cacheMetric, onFirstFrame, playbackUri, sourceUri]);
+  }, []);
+
+  const handlePlaybackMetric = useCallback((metric) => {
+    const currentCacheMetric = cacheMetricRef.current;
+    console.log("[VideoFullScreenViewer] Playback metric received:", {
+      sourceUri: sourceUriRef.current,
+      playbackUri: playbackUriRef.current,
+      cacheHit: currentCacheMetric?.cacheHit,
+      downloadMs: currentCacheMetric?.downloadMs || 0,
+      cacheHitRate: currentCacheMetric?.cacheHitRate,
+      bufferingMs: metric.bufferingMs,
+      startupMs: metric.startupMs,
+    });
+  }, []);
+
+  const handleProgress = useCallback(
+    ({ currentTime, duration }) => {
+      if (!visible || !progressItem || !resumeChoice) return;
+
+      const now = Date.now();
+      if (now - lastSavedAtRef.current < PROGRESS_SAVE_INTERVAL_MS) return;
+
+      lastSavedAtRef.current = now;
+      saveVideoProgress(
+        progressOwner,
+        progressItem,
+        {
+          positionSeconds: currentTime,
+          durationSeconds: duration,
+        },
+        { token: authToken }
+      );
+    },
+    [authToken, progressItem, progressOwner, resumeChoice, visible]
+  );
+
+  const handlePlaybackEnd = useCallback((progress = {}) => {
+    if (progressItem) {
+      const currentTime = Number(progress.currentTime || 0);
+      const duration = Number(progress.duration || 0);
+      if (!duration || duration - currentTime > 2) return;
+      clearVideoProgress(progressOwner, progressItem, { token: authToken });
+    }
+  }, [authToken, progressItem, progressOwner]);
+
+  const handleContinueWatching = useCallback(() => {
+    setResumeChoice("continue");
+  }, []);
+
+  const handlePlayFromBeginning = useCallback(() => {
+    if (progressItem) {
+      clearVideoProgress(progressOwner, progressItem, { token: authToken });
+    }
+    setSavedProgress(null);
+    setResumeChoice("beginning");
+  }, [authToken, progressItem, progressOwner]);
+
+  const showResumePrompt =
+    Boolean(currentMediaId) &&
+    Boolean(savedProgress && !resumeChoice && !progressLoading) &&
+    shouldOfferResume(savedProgress, currentMediaId);
+  const shouldPlay = visible && Boolean(playbackSource) && !cacheLoading && !progressLoading && Boolean(resumeChoice);
+  const initialPositionSeconds =
+    resumeChoice === "continue" && shouldOfferResume(savedProgress, currentMediaId)
+      ? savedProgress?.lastPosition ?? savedProgress?.positionSeconds ?? 0
+      : 0;
 
   return (
     <Modal
@@ -96,62 +235,60 @@ export default function VideoFullScreenViewer({
       <StatusBar hidden={visible} barStyle="light-content" translucent backgroundColor="transparent" />
       <View style={styles.container}>
         <TouchableOpacity style={styles.closeButton} onPress={onClose} activeOpacity={0.85}>
-          <Ionicons name="close-circle" size={36} color="#fff" />
+          <Ionicons name="close-circle" size={40} color="#fff" />
         </TouchableOpacity>
 
         {canDelete ? (
           <TouchableOpacity style={styles.deleteButton} onPress={onDelete} activeOpacity={0.85}>
-            <Ionicons name="trash" size={22} color="#FCA5A5" />
+            <Ionicons name="trash" size={26} color="#FCA5A5" />
           </TouchableOpacity>
         ) : null}
 
-        {playbackUri ? (
+        {playbackSource ? (
           <>
-            <ZoomableMedia resetKey={playbackUri} style={styles.fullScreenVideo}>
+            <ZoomableMedia style={styles.fullScreenVideo}>
               <VideoPlayer
-                key={playbackUri}
-                source={playbackUri}
+                key={`${playbackSource.uri}-${resumeChoice || "waiting"}`}
+                source={playbackSource}
                 style={styles.fullScreenVideo}
                 contentFit="contain"
                 nativeControls
                 fullscreen
-                shouldPlay={visible && Boolean(playbackUri)}
+                shouldPlay={shouldPlay}
+                initialPositionSeconds={initialPositionSeconds}
                 surfaceType="textureView"
-                posterSource={thumbnailUri ? { uri: thumbnailUri } : null}
+                posterSource={thumbnailSource}
                 onFirstFrameRender={handleFirstFrame}
-                onPlaybackMetric={(metric) => {
-                  console.log("[VideoFullScreenViewer] Playback metric received:", {
-                    sourceUri,
-                    playbackUri,
-                    cacheHit: cacheMetric?.cacheHit,
-                    downloadMs: cacheMetric?.downloadMs || 0,
-                    cacheHitRate: cacheMetric?.cacheHitRate,
-                    bufferingMs: metric.bufferingMs,
-                    startupMs: metric.startupMs,
-                  });
-                }}
+                onPlaybackMetric={handlePlaybackMetric}
+                onPlaybackProgress={handleProgress}
+                onPlaybackEnd={handlePlaybackEnd}
               />
             </ZoomableMedia>
 
-            {((cacheLoading || showCover) && !hasFirstFrame) ? (
+            {((cacheLoading || progressLoading || showCover) && !hasFirstFrame && !showResumePrompt) ? (
               <View style={styles.videoLoadingCover} pointerEvents="none">
-                {thumbnailUri ? (
-                  <CachedImage
-                    source={{ uri: thumbnailUri }}
-                    style={styles.fullScreenVideo}
-                    resizeMode="contain"
-                  />
+                {thumbnailSource ? (
+                  <CachedImage source={thumbnailSource} style={styles.fullScreenVideo} resizeMode="contain" />
                 ) : null}
                 <ActivityIndicator size="large" color="#fff" style={styles.videoLoadingIndicator} />
-                {cacheLoading ? <Text style={styles.loadingText}>Preparing video...</Text> : null}
+                {cacheLoading || progressLoading ? <Text style={styles.loadingText}>Preparing video...</Text> : null}
               </View>
             ) : null}
+
+            <ContinueWatchingModal
+              visible={showResumePrompt}
+              thumbnailSource={thumbnailSource}
+              title={mediaItem?.original_file_name || mediaItem?.stored_file_name || mediaItem?.title || "Video"}
+              positionSeconds={savedProgress?.positionSeconds}
+              durationSeconds={savedProgress?.durationSeconds}
+              onContinue={handleContinueWatching}
+              onStartOver={handlePlayFromBeginning}
+              onClose={handlePlayFromBeginning}
+            />
           </>
         ) : (
           <View style={[styles.fullScreenVideo, { justifyContent: 'center', alignItems: 'center' }]}>
-            <Text style={styles.noVideoText}>
-              {sourceUri ? `Loading video...` : `No video available`}
-            </Text>
+            <Text style={styles.noVideoText}>{sourceUri ? `Loading video...` : `No video available`}</Text>
           </View>
         )}
       </View>
@@ -195,8 +332,8 @@ const styles = StyleSheet.create({
     top: 40,
     right: 20,
     zIndex: 2,
-    backgroundColor: "rgba(0,0,0,0.5)",
-    borderRadius: 20,
+    backgroundColor: "#000000",
+    borderRadius: 22,
     padding: 2,
   },
   deleteButton: {
@@ -204,10 +341,10 @@ const styles = StyleSheet.create({
     top: 42,
     left: 20,
     zIndex: 2,
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: "rgba(0,0,0,0.5)",
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "#000000",
     alignItems: "center",
     justifyContent: "center",
   },

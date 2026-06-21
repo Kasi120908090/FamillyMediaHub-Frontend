@@ -3,6 +3,7 @@ import { AppState, Platform } from "react-native";
 import { backupAutoSyncService } from "../services/backupAutoSyncService";
 import { backupBackgroundTask } from "../services/backupBackgroundTask";
 import { userService } from "../services/userService";
+import { logError, logEvent } from "../utils/logger";
 
 const getLoggedInChildId = (user) =>
   user?.child_id ||
@@ -21,6 +22,18 @@ const getDeviceId = (user, parentDevices) =>
   user?.device?.id ||
   parentDevices?.[0]?.id ||
   null;
+
+const normalizeMacAddress = (value) =>
+  String(value || "").trim().toUpperCase();
+
+const getDeviceMacAddress = (device) =>
+  normalizeMacAddress(device?.mac_address || device?.macAddress || device?.mac || "");
+
+const findMatchingDevice = (devices, payload) => {
+  const targetMac = normalizeMacAddress(payload?.mac_address);
+  if (!targetMac || !Array.isArray(devices)) return null;
+  return devices.find((device) => getDeviceMacAddress(device) === targetMac) || null;
+};
 
 const makeMacAddress = (seed) => {
   const normalized = String(seed || "family-hub");
@@ -92,11 +105,19 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       const enabled = await backupAutoSyncService.isEnabled().catch(() => false);
 
       if (!enabled) {
+        logEvent("[NATIVE_CRASH_CANDIDATE]", {
+          phase: "backup_autosync_disabled",
+        });
         await stopAutoSync();
         return;
       }
 
-      await backupAutoSyncService.runOnce(latestContextRef.current).catch(() => {});
+      await backupAutoSyncService.runOnce(latestContextRef.current).catch((error) => {
+        logError("[NATIVE_CRASH_CANDIDATE]", error, {
+          phase: "backup_autosync_run_once",
+          platform: Platform.OS,
+        });
+      });
     };
 
     const ensureDeviceId = async () => {
@@ -106,23 +127,36 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
         return existingDeviceId;
       }
 
+      const devicePayload = createDevicePayload(currentUser);
+      const matchingDevice = findMatchingDevice(parentDevices, devicePayload);
+      if (matchingDevice?.id) {
+        return matchingDevice.id;
+      }
+
       deviceRegistrationRef.current = true;
 
       try {
-        const createdDevice = await userService.createDevice(createDevicePayload(currentUser), authToken);
+        const latestDevices = await refreshDevices?.();
+        const latestMatch = findMatchingDevice(latestDevices, devicePayload);
+        if (latestMatch?.id) {
+          return latestMatch.id;
+        }
+
+        const createdDevice = await userService.createDevice(devicePayload, authToken);
         const devices = await refreshDevices?.();
-        return createdDevice?.id || devices?.[0]?.id || null;
+        return createdDevice?.id || findMatchingDevice(devices, devicePayload)?.id || devices?.[0]?.id || null;
       } catch (error) {
-        const message = String(error?.message || "").toLowerCase();
+        const message = String(error?.message || error?.data?.detail || "").toLowerCase();
         const duplicateDevice =
           message.includes("mac address") ||
           message.includes("already exists") ||
           message.includes("duplicate") ||
+          error?.status === 400 ||
           error?.status === 409;
 
         if (duplicateDevice) {
           const devices = await refreshDevices?.();
-          return devices?.[0]?.id || null;
+          return findMatchingDevice(devices, devicePayload)?.id || devices?.[0]?.id || null;
         }
 
         return null;
@@ -142,6 +176,13 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       }
 
       const settings = await backupAutoSyncService.getSettings();
+      logEvent("[USE_EFFECT_TRIGGERED]", {
+        hook: "useBackupAutoSync",
+        hasToken: Boolean(authToken),
+        userId: currentUser?.id,
+        enabled: settings.enabled,
+        platform: Platform.OS,
+      });
 
       if (!isMounted || !settings.enabled) {
         await stopAutoSync();
@@ -174,7 +215,12 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       await backupBackgroundTask.saveContext(latestContextRef.current);
       await backupBackgroundTask.register({
         intervalMinutes: settings.intervalMinutes,
-      }).catch(() => {});
+      }).catch((error) => {
+        logError("[NATIVE_CRASH_CANDIDATE]", error, {
+          phase: "background_task_register",
+          platform: Platform.OS,
+        });
+      });
 
       run();
 

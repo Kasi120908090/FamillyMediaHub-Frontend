@@ -33,26 +33,21 @@ export default function VideoThumbnail({
   useEffect(() => {
     let isMounted = true;
 
-    setGeneratedThumb(null);
-
-    if (remoteThumbSource?.uri) {
-      return () => {
-        isMounted = false;
-      };
-    }
-
-    getOrCreateVideoThumbnailUri(item).then((uri) => {
+    getOrCreateVideoThumbnailUri(item, null, { token: authToken }).then((uri) => {
       if (isMounted) {
-        setGeneratedThumb(uri);
+        setGeneratedThumb((current) => (current === uri ? current : uri));
       }
     });
 
     return () => {
       isMounted = false;
     };
-  }, [item, remoteThumbSource?.uri]);
+  }, [item, remoteThumbSource?.uri, authToken]);
 
-  const displaySource = remoteThumbSource?.uri ? remoteThumbSource : (generatedThumb ? { uri: generatedThumb } : null);
+  const displaySource =
+    generatedThumb && generatedThumb !== remoteThumbSource?.uri
+      ? { uri: generatedThumb }
+      : remoteThumbSource || (generatedThumb ? { uri: generatedThumb } : null);
 
   return (
     <View style={[styles.container, style]}>

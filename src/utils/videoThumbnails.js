@@ -1,7 +1,6 @@
-import * as VideoThumbnails from "expo-video-thumbnails";
+﻿import * as VideoThumbnails from "expo-video-thumbnails";
 import * as FileSystem from "expo-file-system/legacy";
-import { getMediaUri, getVideoThumbnailUri } from "./media";
-import { prepareCachedVideoUri } from "./videoCache";
+import { getMediaUri, getVideoThumbnailUri, isBackupMedia } from "./media";
 
 const THUMBNAIL_DIR = `${FileSystem.cacheDirectory}video-thumbnails/`;
 
@@ -24,6 +23,8 @@ const hashString = (value) => {
 
 const getCachedThumbnailPath = (videoUri) =>
   videoUri ? `${THUMBNAIL_DIR}${hashString(videoUri)}.jpg` : null;
+const getCachedVideoPath = (videoUri) =>
+  videoUri ? `${THUMBNAIL_DIR}${hashString(videoUri)}-source.mp4` : null;
 const isRemoteUri = (uri) => /^https?:\/\//i.test(String(uri || ""));
 
 const ensureDirectory = async (directoryUri) => {
@@ -34,16 +35,40 @@ const ensureDirectory = async (directoryUri) => {
   }
 };
 
-const getLocalVideoUriForThumbnail = async (videoUri) => {
+const getLocalVideoUriForThumbnail = async (videoUri, options = {}) => {
   if (!isRemoteUri(videoUri)) {
     return videoUri;
   }
 
-  const cacheMetric = await prepareCachedVideoUri(videoUri);
-  return cacheMetric?.uri || videoUri;
+  if (!options.allowRemoteDownload) {
+    return null;
+  }
+
+  const cachePath = getCachedVideoPath(videoUri);
+  if (!cachePath) {
+    return null;
+  }
+
+  const cachedInfo = await FileSystem.getInfoAsync(cachePath, { size: true });
+  if (cachedInfo.exists && Number(cachedInfo.size || 0) > 0) {
+    return cachePath;
+  }
+
+  await ensureDirectory(THUMBNAIL_DIR);
+  await FileSystem.downloadAsync(videoUri, cachePath, {
+    headers: options.headers || {},
+  });
+
+  const downloadedInfo = await FileSystem.getInfoAsync(cachePath, { size: true });
+  if (!downloadedInfo.exists || Number(downloadedInfo.size || 0) <= 0) {
+    await FileSystem.deleteAsync(cachePath, { idempotent: true }).catch(() => {});
+    return null;
+  }
+
+  return cachePath;
 };
 
-const createCachedVideoThumbnailUri = async (videoUri) => {
+const createCachedVideoThumbnailUri = async (videoUri, options = {}) => {
   const cachePath = getCachedThumbnailPath(videoUri);
 
   if (!videoUri || !cachePath) {
@@ -58,31 +83,56 @@ const createCachedVideoThumbnailUri = async (videoUri) => {
 
   await ensureDirectory(THUMBNAIL_DIR);
 
-  const localVideoUri = await getLocalVideoUriForThumbnail(videoUri);
-  const thumbnail = await VideoThumbnails.getThumbnailAsync(localVideoUri, {
-    time: 1000,
-    quality: 0.75,
-  });
+  const localVideoUri = await getLocalVideoUriForThumbnail(videoUri, options);
 
-  if (!thumbnail?.uri) {
+  if (!localVideoUri) {
     return null;
   }
 
-  await FileSystem.copyAsync({
-    from: thumbnail.uri,
-    to: cachePath,
-  });
+  try {
+    const thumbnail = await VideoThumbnails.getThumbnailAsync(localVideoUri, {
+      time: 1000,
+      quality: 0.75,
+    });
 
-  return cachePath;
+    if (!thumbnail?.uri) {
+      return null;
+    }
+
+    await FileSystem.copyAsync({
+      from: thumbnail.uri,
+      to: cachePath,
+    });
+
+    return cachePath;
+  } finally {
+    if (isRemoteUri(videoUri) && localVideoUri !== videoUri) {
+      await FileSystem.deleteAsync(localVideoUri, { idempotent: true }).catch(() => {});
+    }
+  }
 };
 
-export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri) => {
+export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri, options = {}) => {
+  const videoUri = explicitVideoUri || getMediaUri(item);
+  const headers = options.token ? { Authorization: `Bearer ${options.token}` } : options.headers;
+  const allowRemoteDownload = Boolean(
+    options.allowRemoteDownload ||
+      isBackupMedia(item) ||
+      headers?.Authorization
+  );
+
+  if (videoUri && !isRemoteUri(videoUri)) {
+    const generatedUri = await createCachedVideoThumbnailUri(videoUri);
+    if (generatedUri) {
+      return generatedUri;
+    }
+  }
+
   const remoteThumbnailUri = getVideoThumbnailUri(item);
   if (remoteThumbnailUri) {
     return remoteThumbnailUri;
   }
 
-  const videoUri = explicitVideoUri || getMediaUri(item);
   if (!videoUri) return null;
 
   // Tier 1: Memory Cache
@@ -91,7 +141,7 @@ export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri) => {
   if (!pendingThumbnails.has(videoUri)) {
     pendingThumbnails.set(
       videoUri,
-      createCachedVideoThumbnailUri(videoUri)
+      createCachedVideoThumbnailUri(videoUri, { allowRemoteDownload, headers })
         .then(uri => {
           if (uri) memoryCache.set(videoUri, uri);
           return uri;

@@ -1,5 +1,5 @@
 import { useEffect, useState, useMemo } from "react";
-import * as FileSystem from "expo-file-system";
+import * as FileSystem from "expo-file-system/legacy";
 
 const CACHE_DIR = `${FileSystem.cacheDirectory || ""}family-media-cache/`;
 const memoryCache = new Map();
@@ -24,7 +24,7 @@ const getExtension = (uri) => {
   return match ? `.${match[1].toLowerCase()}` : "";
 };
 
-const getCachedFileUri = (uri) => `${CACHE_DIR}${hashString(uri)}${getExtension(uri)}`;
+const getCachedFileUri = (cacheKey, uri) => `${CACHE_DIR}${hashString(cacheKey)}${getExtension(uri)}`;
 
 const ensureCacheDir = async () => {
   if (!FileSystem.cacheDirectory) {
@@ -50,8 +50,8 @@ export const getCachedMediaUri = async (uri, headers = {}) => {
     return memoryCache.get(cacheKey);
   }
 
-  if (pendingDownloads.has(uri)) {
-    return pendingDownloads.get(uri);
+  if (pendingDownloads.has(cacheKey)) {
+    return pendingDownloads.get(cacheKey);
   }
 
   const downloadPromise = (async () => {
@@ -61,7 +61,7 @@ export const getCachedMediaUri = async (uri, headers = {}) => {
       return uri;
     }
 
-    const fileUri = getCachedFileUri(uri);
+    const fileUri = getCachedFileUri(cacheKey, uri);
     const fileInfo = await FileSystem.getInfoAsync(fileUri);
 
     if (fileInfo.exists) {
@@ -75,10 +75,10 @@ export const getCachedMediaUri = async (uri, headers = {}) => {
   })()
     .catch(() => uri)
     .finally(() => {
-      pendingDownloads.delete(uri);
+      pendingDownloads.delete(cacheKey);
     });
 
-  pendingDownloads.set(uri, downloadPromise);
+  pendingDownloads.set(cacheKey, downloadPromise);
   return downloadPromise;
 };
 

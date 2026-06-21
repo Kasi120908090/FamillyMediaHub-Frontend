@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   InteractionManager,
+  Modal,
   ScrollView,
   StyleSheet,
   Switch,
@@ -23,6 +24,7 @@ import { moderateScale } from "../../theme/responsive";
 const bytesToGb = (bytes = 0) => `${(Number(bytes || 0) / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 
 const formatCount = (value = 0) => Number(value || 0).toLocaleString();
+const BACKUP_TYPES = ["photo", "video", "file"];
 
 const getFileKind = (item) => {
   const type = String(item.content_type || "").toLowerCase();
@@ -63,12 +65,17 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
   const [isScanning, setIsScanning] = useState(false);
   const [isTogglingSync, setIsTogglingSync] = useState(false);
   const [scanMessage, setScanMessage] = useState("");
+  const [enableModalVisible, setEnableModalVisible] = useState(false);
+  const [draftMediaTypes, setDraftMediaTypes] = useState(BACKUP_TYPES);
+  const [enableValidation, setEnableValidation] = useState("");
 
   const isAutoSyncEnabled = Boolean(settings?.enabled);
   const mediaTypes = settings?.mediaTypes || [];
   const photos = mediaTypes.includes("photo");
   const videos = mediaTypes.includes("video");
   const files = mediaTypes.includes("file");
+  const hasSelectedBackupType = mediaTypes.some((type) => BACKUP_TYPES.includes(type));
+  const canScanNow = isAutoSyncEnabled && hasSelectedBackupType && !isScanning;
 
   const deviceId =
     currentUser?.device_id ||
@@ -199,6 +206,10 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
   }, [loadState]);
 
   const updateMediaType = async (type, enabled) => {
+    if (!isAutoSyncEnabled) {
+      return;
+    }
+
     const nextMediaTypes = new Set(settings?.mediaTypes || []);
 
     if (enabled) {
@@ -213,6 +224,77 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     setSettings(nextSettings);
   };
 
+  const toggleDraftMediaType = (type) => {
+    setEnableValidation("");
+    setDraftMediaTypes((current) => {
+      const nextTypes = new Set(current);
+
+      if (nextTypes.has(type)) {
+        nextTypes.delete(type);
+      } else {
+        nextTypes.add(type);
+      }
+
+      return Array.from(nextTypes);
+    });
+  };
+
+  const cancelEnableBackup = () => {
+    setEnableModalVisible(false);
+    setEnableValidation("");
+    setDraftMediaTypes(settings?.mediaTypes?.length ? settings.mediaTypes : BACKUP_TYPES);
+    setSettings((current) => ({
+      ...(current || {}),
+      enabled: false,
+    }));
+  };
+
+  const enableBackup = async () => {
+    if (draftMediaTypes.length < 1) {
+      setEnableValidation("Please select at least one backup type.");
+      setSettings((current) => ({
+        ...(current || {}),
+        enabled: false,
+      }));
+      return;
+    }
+
+    setIsTogglingSync(true);
+    setScanMessage("");
+
+    try {
+      const nextSettings = await backupAutoSyncService.updateSettings({
+        enabled: true,
+        mediaTypes: draftMediaTypes,
+      });
+
+      setSettings(nextSettings);
+      setEnableModalVisible(false);
+      setEnableValidation("");
+      setScanMessage("Auto sync enabled.");
+
+      if (authToken && deviceId) {
+        await backupBackgroundTask.saveContext({
+          token: authToken,
+          deviceId,
+          childId,
+          settings: nextSettings,
+        }).catch(() => {});
+        await backupBackgroundTask.register({
+          intervalMinutes: nextSettings.intervalMinutes,
+        }).catch(() => {});
+      }
+
+      await loadState();
+    } catch (error) {
+      setScanMessage(`Error: ${error?.message || "Unable to enable backup."}`);
+      await loadState().catch(() => {});
+    } finally {
+      setIsTogglingSync(false);
+      setTimeout(() => setScanMessage(""), 5000);
+    }
+  };
+
   const toggleAutoSync = async (enabled) => {
     if (isTogglingSync) {
       return;
@@ -220,13 +302,13 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
 
     setIsTogglingSync(true);
     setScanMessage("");
-    setSettings((current) => ({
-      ...(current || {}),
-      enabled,
-    }));
 
     try {
       if (!enabled) {
+        setSettings((current) => ({
+          ...(current || {}),
+          enabled: false,
+        }));
         setIsScanning(false);
         await backupAutoSyncService.stopNow();
         await backupBackgroundTask.saveContext(null).catch(() => {});
@@ -236,10 +318,9 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         return;
       }
 
-      const nextSettings = await backupAutoSyncService.startNow();
-      setSettings(nextSettings);
-      setScanMessage("Auto sync enabled.");
-      await loadState();
+      setDraftMediaTypes(settings?.mediaTypes?.length ? settings.mediaTypes : BACKUP_TYPES);
+      setEnableValidation("");
+      setEnableModalVisible(true);
     } catch (error) {
       setScanMessage(`Error: ${error?.message || "Unable to update auto sync."}`);
       await loadState().catch(() => {});
@@ -273,6 +354,12 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           { text: "Cancel", style: "cancel" },
         ]
       );
+      return;
+    }
+
+    if (!hasSelectedBackupType) {
+      setScanMessage("Select at least one backup type.");
+      setTimeout(() => setScanMessage(""), 5000);
       return;
     }
 
@@ -346,6 +433,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       await loadState();
 
       const completed = await backupService.resumeQueue(authToken, {
+        mediaTypes: settings?.mediaTypes || [],
         shouldContinue: async () => backupAutoSyncService.isEnabled(),
         onProgress: async (progress) => {
           setScanMessage(
@@ -383,7 +471,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
 
     Alert.alert(
       "Skipped Files",
-      `The following ${list.length} files were skipped (0 bytes):\n\n${list
+      `The following ${list.length} files were skipped because they were unreadable:\n\n${list
         .slice(0, 10)
         .join("\n")}${list.length > 10 ? "\n...and more" : ""}`
     );
@@ -486,6 +574,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           stats={backupStats.photo}
           value={photos}
           onValueChange={(enabled) => updateMediaType("photo", enabled)}
+          disabled={!isAutoSyncEnabled || isTogglingSync}
         />
         <MediaToggle
           icon="videocam"
@@ -493,6 +582,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           stats={backupStats.video}
           value={videos}
           onValueChange={(enabled) => updateMediaType("video", enabled)}
+          disabled={!isAutoSyncEnabled || isTogglingSync}
         />
         <MediaToggle
           icon="document-text"
@@ -500,6 +590,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           stats={backupStats.file}
           value={files}
           onValueChange={(enabled) => updateMediaType("file", enabled)}
+          disabled={!isAutoSyncEnabled || isTogglingSync}
         />
 
         <View style={styles.statusCard}>
@@ -535,7 +626,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           <TouchableOpacity style={styles.skippedRow} onPress={showSkippedList}>
             <Ionicons name="information-circle-outline" size={16} color="#6B7280" />
             <Text style={styles.skippedText}>
-              {snapshot.meta.last_autosync_skipped_count} ghost files skipped. Tap to view.
+              {snapshot.meta.last_autosync_skipped_count} unreadable files skipped. Tap to view.
             </Text>
           </TouchableOpacity>
         )}
@@ -543,17 +634,27 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         <TouchableOpacity
           style={[
             styles.scanNowButton,
-            (isScanning) && styles.scanNowButtonDisabled,
-            (!isAutoSyncEnabled && !isScanning) && { backgroundColor: "#9CA3AF" },
+            !canScanNow && styles.scanNowButtonDisabled,
           ]}
           onPress={scanNow}
-          disabled={isScanning}
+          disabled={!canScanNow}
         >
           <Ionicons name={isScanning ? "sync" : "search"} size={16} color="#FFFFFF" />
           <Text style={styles.scanNowButtonText}>
-            {isScanning ? "Scanning / Uploading..." : isAutoSyncEnabled ? "Scan Now" : "Auto Sync Off"}
+            {isScanning
+              ? "Scanning / Uploading..."
+              : isAutoSyncEnabled && hasSelectedBackupType
+                ? "Scan Now"
+                : "Scan Now"}
           </Text>
         </TouchableOpacity>
+
+        {isAutoSyncEnabled && !hasSelectedBackupType ? (
+          <View style={styles.validationBanner}>
+            <Ionicons name="information-circle-outline" size={15} color="#92400E" />
+            <Text style={styles.validationBannerText}>Select at least one backup type.</Text>
+          </View>
+        ) : null}
 
         {scanMessage ? (
           <View style={styles.scanMessageBox}>
@@ -585,12 +686,66 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           <Text style={styles.footerText}>All selected items are saved in Media on your LAN backup server.</Text>
         </View>
       </ScrollView>
+
+      <Modal
+        visible={enableModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={cancelEnableBackup}
+      >
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity style={styles.modalDismissArea} activeOpacity={1} onPress={cancelEnableBackup} />
+          <View style={styles.bottomSheet}>
+            <View style={styles.sheetHandle} />
+            <Text style={styles.sheetTitle}>Enable Backup</Text>
+            <Text style={styles.sheetMessage}>Choose what you want to back up.</Text>
+
+            <BackupTypeOption
+              icon="image-outline"
+              title="Photos"
+              selected={draftMediaTypes.includes("photo")}
+              onPress={() => toggleDraftMediaType("photo")}
+            />
+            <BackupTypeOption
+              icon="videocam-outline"
+              title="Videos"
+              selected={draftMediaTypes.includes("video")}
+              onPress={() => toggleDraftMediaType("video")}
+            />
+            <BackupTypeOption
+              icon="document-text-outline"
+              title="Files"
+              selected={draftMediaTypes.includes("file")}
+              onPress={() => toggleDraftMediaType("file")}
+            />
+
+            {enableValidation ? (
+              <Text style={styles.validationText}>{enableValidation}</Text>
+            ) : null}
+
+            <View style={styles.sheetActions}>
+              <TouchableOpacity style={styles.cancelButton} onPress={cancelEnableBackup} disabled={isTogglingSync}>
+                <Text style={styles.cancelButtonText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.enableButton, isTogglingSync && styles.enableButtonDisabled]}
+                onPress={enableBackup}
+                disabled={isTogglingSync}
+              >
+                <Text style={styles.enableButtonText}>
+                  {isTogglingSync ? "Enabling..." : "Enable Backup"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
-const MediaToggle = ({ icon, title, stats, value, onValueChange }) => (
-  <View style={styles.mediaCard}>
+const MediaToggle = ({ icon, title, stats, value, onValueChange, disabled }) => (
+  <View style={[styles.mediaCard, disabled && styles.mediaCardDisabled]}>
     <View style={styles.mediaLeft}>
       <View style={styles.mediaIcon}>
         <Ionicons name={icon} size={20} color="#5B3FFF" />
@@ -607,8 +762,21 @@ const MediaToggle = ({ icon, title, stats, value, onValueChange }) => (
       onValueChange={onValueChange}
       trackColor={{ false: "#E5E7EB", true: "#5B3FFF" }}
       thumbColor="#FFFFFF"
+      disabled={disabled}
     />
   </View>
+);
+
+const BackupTypeOption = ({ icon, title, selected, onPress }) => (
+  <TouchableOpacity style={styles.optionRow} onPress={onPress} activeOpacity={0.82}>
+    <View style={[styles.optionCheckbox, selected && styles.optionCheckboxSelected]}>
+      {selected ? <Ionicons name="checkmark" size={14} color="#FFFFFF" /> : null}
+    </View>
+    <View style={styles.optionIcon}>
+      <Ionicons name={icon} size={19} color="#5B3FFF" />
+    </View>
+    <Text style={styles.optionTitle}>{title}</Text>
+  </TouchableOpacity>
 );
 
 const styles = StyleSheet.create({
@@ -791,6 +959,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
+  mediaCardDisabled: {
+    opacity: 0.52,
+  },
   mediaLeft: {
     flexDirection: "row",
     alignItems: "center",
@@ -900,7 +1071,8 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   scanNowButtonDisabled: {
-    opacity: 0.6,
+    backgroundColor: "#9CA3AF",
+    opacity: 0.72,
   },
   scanNowButtonText: {
     color: "#FFFFFF",
@@ -958,5 +1130,139 @@ const styles = StyleSheet.create({
     fontSize: typography.caption,
     fontWeight: "800",
     minWidth: moderateScale(30),
+  },
+  modalOverlay: {
+    flex: 1,
+    justifyContent: "flex-end",
+    backgroundColor: "rgba(17, 24, 39, 0.42)",
+  },
+  modalDismissArea: {
+    flex: 1,
+  },
+  bottomSheet: {
+    paddingHorizontal: layout.screenPadding,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xxl,
+    borderTopLeftRadius: borderRadius.lg,
+    borderTopRightRadius: borderRadius.lg,
+    backgroundColor: "#FFFFFF",
+  },
+  sheetHandle: {
+    alignSelf: "center",
+    width: moderateScale(42),
+    height: moderateScale(4),
+    borderRadius: 999,
+    backgroundColor: "#D1D5DB",
+    marginBottom: spacing.lg,
+  },
+  sheetTitle: {
+    color: "#111827",
+    fontSize: typography.heading,
+    fontWeight: "900",
+  },
+  sheetMessage: {
+    marginTop: spacing.xs,
+    marginBottom: spacing.md,
+    color: "#6B7280",
+    fontSize: typography.body,
+    fontWeight: "600",
+  },
+  optionRow: {
+    minHeight: moderateScale(54),
+    borderRadius: borderRadius.md,
+    borderWidth: 1,
+    borderColor: "#F0EEF8",
+    paddingHorizontal: spacing.md,
+    marginTop: spacing.sm,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    backgroundColor: "#FFFFFF",
+  },
+  optionCheckbox: {
+    width: moderateScale(22),
+    height: moderateScale(22),
+    borderRadius: moderateScale(6),
+    borderWidth: 1,
+    borderColor: "#C7C4D8",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#FFFFFF",
+  },
+  optionCheckboxSelected: {
+    borderColor: "#5B3FFF",
+    backgroundColor: "#5B3FFF",
+  },
+  optionIcon: {
+    width: moderateScale(34),
+    height: moderateScale(34),
+    borderRadius: borderRadius.sm,
+    backgroundColor: "#F4F0FF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  optionTitle: {
+    color: "#111827",
+    fontSize: typography.body,
+    fontWeight: "800",
+  },
+  validationText: {
+    marginTop: spacing.sm,
+    color: "#DC2626",
+    fontSize: typography.caption,
+    fontWeight: "700",
+  },
+  validationBanner: {
+    marginHorizontal: layout.screenPadding,
+    marginTop: spacing.sm,
+    padding: spacing.md,
+    borderRadius: borderRadius.md,
+    backgroundColor: "#FFFBEB",
+    borderWidth: 1,
+    borderColor: "#FDE68A",
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+  },
+  validationBannerText: {
+    color: "#92400E",
+    fontSize: typography.caption,
+    fontWeight: "800",
+  },
+  sheetActions: {
+    marginTop: spacing.lg,
+    flexDirection: "row",
+    gap: spacing.sm,
+  },
+  cancelButton: {
+    flex: 1,
+    minHeight: moderateScale(46),
+    borderRadius: borderRadius.md,
+    borderWidth: 1,
+    borderColor: "#D1D5DB",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#FFFFFF",
+  },
+  cancelButtonText: {
+    color: "#374151",
+    fontSize: typography.body,
+    fontWeight: "800",
+  },
+  enableButton: {
+    flex: 1.35,
+    minHeight: moderateScale(46),
+    borderRadius: borderRadius.md,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#5B3FFF",
+  },
+  enableButtonDisabled: {
+    opacity: 0.65,
+  },
+  enableButtonText: {
+    color: "#FFFFFF",
+    fontSize: typography.body,
+    fontWeight: "900",
   },
 });

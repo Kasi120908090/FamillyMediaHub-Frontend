@@ -1,10 +1,13 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as SQLite from "expo-sqlite";
 
 export const BACKUP_QUEUE_STATUS = {
   PENDING: "PENDING",
   UPLOADING: "UPLOADING",
+  PAUSED: "PAUSED",
   COMPLETE: "COMPLETE",
   FAILED: "FAILED",
+  CANCELED: "CANCELED",
 };
 
 const CACHE_TABLE = "media_cache";
@@ -16,13 +19,20 @@ const now = () => new Date().toISOString();
 const createLocalId = () =>
   `backup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+const getNullableSize = (item) => {
+  const raw = item.file_size ?? item.fileSize ?? item.size ?? item.sizeBytes ?? null;
+  const numeric = raw === null || raw === undefined ? null : Number(raw);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+};
+
 const normalizeQueueItem = (item) => ({
   id: item.id || createLocalId(),
   upload_id: item.upload_id || item.uploadId || null,
   local_uri: item.local_uri || item.localUri || item.uri || "",
   file_name: item.file_name || item.fileName || item.name || "backup-file",
-  file_size: Number(item.file_size || item.fileSize || item.size || 0),
+  file_size: getNullableSize(item),
   content_type: item.content_type || item.contentType || item.mimeType || "application/octet-stream",
+  kind: item.kind || item.mediaType || item.expectedBackupType || null,
   device_id: item.device_id || item.deviceId || null,
   duration: Number(item.duration || 0),
   child_id: item.child_id || item.childId || null,
@@ -30,10 +40,23 @@ const normalizeQueueItem = (item) => ({
   bytes_received: Number(item.bytes_received || item.bytesReceived || 0),
   status: item.status || BACKUP_QUEUE_STATUS.PENDING,
   error: item.error || "",
+  attempts: Number(item.attempts || 0),
+  max_attempts: Number(item.max_attempts || item.maxAttempts || 5),
+  next_retry_at: item.next_retry_at || item.nextRetryAt || null,
+  last_error_code: item.last_error_code || item.lastErrorCode || "",
+  upload_speed_bps: Number(item.upload_speed_bps || item.uploadSpeedBps || 0),
   created_at: item.created_at || now(),
   updated_at: item.updated_at || now(),
   completed_at: item.completed_at || null,
 });
+
+const isInvalidZeroByteQueueItem = (item = {}) => {
+  const fileName = String(item.file_name || item.local_uri || "").toLowerCase();
+  const extension = fileName.split("?")[0].split(".").pop();
+  const sourceExtensions = new Set(["js", "jsx", "ts", "tsx", "map", "json", "lock", "log", "tmp", "cache"]);
+  return sourceExtensions.has(extension);
+};
+
 
 const queueItemColumns = [
   "id",
@@ -42,6 +65,7 @@ const queueItemColumns = [
   "file_name",
   "file_size",
   "content_type",
+  "kind",
   "device_id",
   "duration",
   "child_id",
@@ -49,12 +73,24 @@ const queueItemColumns = [
   "bytes_received",
   "status",
   "error",
+  "attempts",
+  "max_attempts",
+  "next_retry_at",
+  "last_error_code",
+  "upload_speed_bps",
   "created_at",
   "updated_at",
   "completed_at",
 ];
 
-const toSqlValues = (item) => queueItemColumns.map((column) => item[column] ?? null);
+const toSqlValues = (item) =>
+  queueItemColumns.map((column) => {
+    if (column === "file_size") {
+      return item.file_size ?? -1;
+    }
+
+    return item[column] ?? null;
+  });
 
 const createAsyncStorageStore = () => {
   const readQueue = async () => {
@@ -108,21 +144,13 @@ const createAsyncStorageStore = () => {
     clearComplete: async () => {
       await writeQueue((await readQueue()).filter((item) => item.status !== BACKUP_QUEUE_STATUS.COMPLETE));
     },
+    clearInvalidZeroByte: async () => {
+      await writeQueue((await readQueue()).filter((item) => !isInvalidZeroByteQueueItem(item)));
+    },
   };
 };
 
-const loadExpoSQLite = () => {
-  try {
-    const optionalRequire = eval("require");
-    return optionalRequire("expo-sqlite");
-  } catch (error) {
-    return null;
-  }
-};
-
 const createSQLiteStore = () => {
-  const SQLite = loadExpoSQLite();
-
   if (!SQLite?.openDatabaseAsync) {
     return null;
   }
@@ -148,8 +176,9 @@ const createSQLiteStore = () => {
           upload_id TEXT,
           local_uri TEXT NOT NULL,
           file_name TEXT NOT NULL,
-          file_size INTEGER NOT NULL,
+          file_size INTEGER,
           content_type TEXT NOT NULL,
+          kind TEXT,
           device_id INTEGER,
           duration REAL NOT NULL DEFAULT 0,
           child_id INTEGER,
@@ -157,6 +186,11 @@ const createSQLiteStore = () => {
           bytes_received INTEGER NOT NULL DEFAULT 0,
           status TEXT NOT NULL,
           error TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          next_retry_at TEXT,
+          last_error_code TEXT,
+          upload_speed_bps INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           completed_at TEXT
@@ -184,6 +218,19 @@ const createSQLiteStore = () => {
         if (!hasDuration) {
           await run(`ALTER TABLE ${TABLE_NAME} ADD COLUMN duration REAL NOT NULL DEFAULT 0`);
         }
+
+        const addColumn = async (name, definition) => {
+          if (!tableInfo.some((col) => col.name === name)) {
+            await run(`ALTER TABLE ${TABLE_NAME} ADD COLUMN ${name} ${definition}`);
+          }
+        };
+
+        await addColumn("kind", "TEXT");
+        await addColumn("attempts", "INTEGER NOT NULL DEFAULT 0");
+        await addColumn("max_attempts", "INTEGER NOT NULL DEFAULT 5");
+        await addColumn("next_retry_at", "TEXT");
+        await addColumn("last_error_code", "TEXT");
+        await addColumn("upload_speed_bps", "INTEGER NOT NULL DEFAULT 0");
       } catch (migrationError) {
         console.error("[BackupQueueStore] SQLite migration failed:", migrationError);
       }
@@ -236,7 +283,12 @@ const createSQLiteStore = () => {
 
       await run(
         `UPDATE ${TABLE_NAME} SET ${assignments} WHERE id = ?`,
-        [...queueItemColumns.filter((column) => column !== "id").map((column) => nextItem[column] ?? null), id]
+        [
+          ...queueItemColumns
+            .filter((column) => column !== "id")
+            .map((column) => (column === "file_size" ? nextItem.file_size ?? -1 : nextItem[column] ?? null)),
+          id,
+        ]
       );
       return nextItem;
     },
@@ -245,6 +297,21 @@ const createSQLiteStore = () => {
     },
     clearComplete: async () => {
       await run(`DELETE FROM ${TABLE_NAME} WHERE status = ?`, [BACKUP_QUEUE_STATUS.COMPLETE]);
+    },
+    clearInvalidZeroByte: async () => {
+      await run(
+        `DELETE FROM ${TABLE_NAME}
+         WHERE lower(file_name) LIKE '%.js'
+            OR lower(file_name) LIKE '%.jsx'
+            OR lower(file_name) LIKE '%.ts'
+            OR lower(file_name) LIKE '%.tsx'
+            OR lower(file_name) LIKE '%.map'
+            OR lower(file_name) LIKE '%.json'
+            OR lower(file_name) LIKE '%.lock'
+            OR lower(file_name) LIKE '%.log'
+            OR lower(file_name) LIKE '%.tmp'
+            OR lower(file_name) LIKE '%.cache'`
+      );
     },
   };
 };
@@ -291,8 +358,9 @@ export const backupQueueStore = {
       id: defaults.id || asset.id,
       local_uri: asset.uri,
       file_name: asset.name || asset.fileName || `backup-${Date.now()}`,
-      file_size: asset.size || asset.fileSize || 0,
+      file_size: asset.fileSize ?? asset.size ?? asset.info?.size ?? null,
       content_type: asset.mimeType || asset.type || "application/octet-stream",
+      kind: asset.kind || asset.mediaType || defaults.kind,
       duration: asset.duration || 0,
       device_id: defaults.device_id,
       child_id: defaults.child_id,
@@ -305,4 +373,5 @@ export const backupQueueStore = {
   update: async (id, updates) => (await getStore()).update(id, updates),
   remove: async (id) => (await getStore()).remove(id),
   clearComplete: async () => (await getStore()).clearComplete(),
+  clearInvalidZeroByte: async () => (await getStore()).clearInvalidZeroByte(),
 };

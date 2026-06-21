@@ -12,7 +12,9 @@ import { InteractionManager } from "react-native";
 import { APP_AVATAR_FALLBACK } from "../config/env";
 import { authService } from "../services/authService";
 import { mediaService } from "../services/mediaService";
+import { mediaFilterService } from "../services/media/MediaFilterService";
 import { userService } from "../services/userService";
+import { logError, logEvent } from "../utils/logger";
 import {
   getDefaultAuthenticatedRoute,
   isChildAccount,
@@ -361,6 +363,13 @@ export function ProfileProvider({ children }) {
   const [isBootstrapping, setIsBootstrapping] = useState(true);
   const childrenListRef = useRef([]);
   const initialRefreshKeyRef = useRef("");
+  const loginInFlightRef = useRef(false);
+
+  logEvent("[PROFILE_CONTEXT_RENDER]", {
+    isAuthenticated: Boolean(authToken && currentUser),
+    userId: currentUser?.id,
+    isBootstrapping,
+  });
 
   useEffect(() => {
     childrenListRef.current = childrenList;
@@ -371,6 +380,7 @@ export function ProfileProvider({ children }) {
       [STORAGE_KEYS.token, token],
       [STORAGE_KEYS.user, JSON.stringify(user)],
     ]);
+    logEvent("[TOKEN_SAVED]", { userId: user?.id });
   }, []);
 
   const clearPersistedSession = useCallback(async () => {
@@ -383,6 +393,10 @@ export function ProfileProvider({ children }) {
     setSelectedParentView(null);
     setSelectedChildDetails(null);
     setSelectedChildId(getLoggedInChildId(user));
+    logEvent("[USER_STATE_UPDATED]", {
+      userId: user?.id,
+      route: getDefaultAuthenticatedRoute(user),
+    });
   }, []);
 
   const markFirstLoginRequired = useCallback(async () => {
@@ -574,6 +588,13 @@ export function ProfileProvider({ children }) {
 
   const login = useCallback(
     async ({ username, password }) => {
+      if (loginInFlightRef.current) {
+        logEvent("[LOGIN_START]", { username, skipped: "already_in_flight" });
+        return null;
+      }
+
+      loginInFlightRef.current = true;
+      logEvent("[LOGIN_START]", { username });
       setIsSubmitting(true);
 
       try {
@@ -609,12 +630,23 @@ export function ProfileProvider({ children }) {
           await fetchChildrenForUser(resolvedUser, response.access_token);
         }
 
-        return {
+        const loginResult = {
           ...response,
           user: resolvedUser,
           route: getDefaultAuthenticatedRoute(resolvedUser),
         };
+
+        logEvent("[LOGIN_SUCCESS]", {
+          username,
+          userId: resolvedUser?.id,
+          route: loginResult.route,
+        });
+        return loginResult;
+      } catch (error) {
+        logError("[LOGIN_FAILURE]", error, { username });
+        throw error;
       } finally {
+        loginInFlightRef.current = false;
         setIsSubmitting(false);
       }
     },
@@ -744,11 +776,11 @@ export function ProfileProvider({ children }) {
       }
 
       const ownerChildId = getLoggedInChildId(currentUser);
+      // If user is a child account, enforce their own ID. 
       const safePayload = ownerChildId
         ? {
             ...payload,
             child_id: ownerChildId,
-            device_id: undefined,
           }
         : payload;
 
@@ -762,7 +794,9 @@ export function ProfileProvider({ children }) {
           previewUri: safePayload.file.uri,
         };
 
-        setMediaItems((currentItems) => sortByDateDesc([itemWithPreview, ...currentItems]));
+        if (mediaFilterService.isSupported(itemWithPreview)) {
+          setMediaItems((currentItems) => sortByDateDesc([itemWithPreview, ...currentItems]));
+        }
         return itemWithPreview;
       } catch (error) {
         return handleProtectedError(error);
@@ -870,7 +904,7 @@ export function ProfileProvider({ children }) {
               })
           );
 
-          const normalizedMedia = mergeMediaItems([parentMedia, ...childMediaGroups]);
+          const normalizedMedia = mediaFilterService.filterSupported(mergeMediaItems([parentMedia, ...childMediaGroups]));
           setMediaItems(sortByDateDesc(normalizedMedia));
           return normalizedMedia;
         }
@@ -878,7 +912,7 @@ export function ProfileProvider({ children }) {
         const media = childId
           ? await mediaService.listMediaForChild(childId, authToken)
           : await mediaService.listMediaForParent(authToken);
-        const normalizedMedia = normalizeMediaResponse(media);
+        const normalizedMedia = mediaFilterService.filterSupported(normalizeMediaResponse(media));
         setMediaItems(sortByDateDesc(normalizedMedia));
         return normalizedMedia;
       } catch (error) {
@@ -914,7 +948,12 @@ export function ProfileProvider({ children }) {
 
         const cachedChild = childrenList.find((child) => String(child.id) === String(childId));
         if (cachedChild) {
-          setSelectedChildDetails(cachedChild);
+          setSelectedChildDetails((currentDetails) => {
+            if (currentDetails?.id === cachedChild.id) {
+              return currentDetails;
+            }
+            return cachedChild;
+          });
         }
 
         if (childAccount && loggedInChildId && String(childId) === String(loggedInChildId)) {
@@ -923,7 +962,12 @@ export function ProfileProvider({ children }) {
             id: childId,
           };
 
-          setSelectedChildDetails(ownChild);
+          setSelectedChildDetails((currentDetails) => {
+            if (currentDetails?.id === ownChild.id) {
+              return currentDetails;
+            }
+            return ownChild;
+          });
           if (authToken) {
             await loadChildMedia(childId);
           }
@@ -936,7 +980,12 @@ export function ProfileProvider({ children }) {
 
         try {
           const child = await userService.getChild(childId, authToken);
-          setSelectedChildDetails(child);
+          setSelectedChildDetails((currentDetails) => {
+            if (currentDetails?.id === child.id) {
+              return currentDetails;
+            }
+            return child;
+          });
           setChildrenList((currentChildren) =>
             currentChildren.map((currentChild) =>
               String(currentChild.id) === String(child.id)
@@ -999,11 +1048,13 @@ export function ProfileProvider({ children }) {
         ]);
 
         if (!storedToken) {
+          logEvent("[NAVIGATE_LOGIN]", { reason: "no_stored_token" });
           return;
         }
 
         const parsedUser = storedUser ? JSON.parse(storedUser) : null;
         setAuthToken(storedToken);
+        logEvent("[TOKEN_RESTORED]", { hasUser: Boolean(parsedUser?.id) });
 
         if (parsedUser && isMounted) {
           applyCurrentUser(parsedUser);
@@ -1030,6 +1081,7 @@ export function ProfileProvider({ children }) {
         await persistSession(storedToken, mergedUser);
       } catch (error) {
         if (isMounted) {
+          logError("[UNHANDLED_ERROR]", error, { phase: "bootstrap_session" });
           await clearPersistedSession();
           setAuthToken("");
           setCurrentUser(null);
@@ -1069,6 +1121,12 @@ export function ProfileProvider({ children }) {
     }
 
     initialRefreshKeyRef.current = refreshKey;
+    logEvent("[AUTH_STATE_CHANGED]", {
+      refreshKey,
+      userId: currentUser?.id,
+      isChildAccount: childAccount,
+      isParentAdminReady: parentAdminReady,
+    });
 
     if (childAccount && loggedInChildId) {
       selectChild(loggedInChildId).catch(() => {});
@@ -1084,6 +1142,7 @@ export function ProfileProvider({ children }) {
           return;
         }
 
+        loadChildMedia(null).catch(() => {});
         refreshChildren().catch(() => {});
         refreshDevices().catch(() => {});
       });
@@ -1104,6 +1163,7 @@ export function ProfileProvider({ children }) {
     childAccount,
     currentUser,
     loggedInChildId,
+    loadChildMedia,
     parentAdminReady,
     refreshChildren,
     refreshDevices,
@@ -1191,17 +1251,6 @@ export function ProfileProvider({ children }) {
       cancelMediaUpload,
     ]
   );
-
-  useEffect(() => {
-    console.log("[Perf] ProfileContext value changed", {
-      authTokenSet: Boolean(authToken),
-      currentUserId: currentUser?.id,
-      mediaItemsLength: mediaItems.length,
-      selectedChildId,
-      isChildAccount: childAccount,
-      isParentAdminReady: parentAdminReady,
-    });
-  }, [authToken, currentUser?.id, mediaItems.length, selectedChildId, childAccount, parentAdminReady]);
 
   return <ProfileContext.Provider value={value}>{children}</ProfileContext.Provider>;
 }

@@ -1,4 +1,5 @@
 import * as MediaLibrary from "expo-media-library";
+import { logError, logEvent } from "./logger";
 
 const MEDIA_PERMISSION_TYPES = ["photo", "video"];
 
@@ -33,6 +34,13 @@ export const requestMediaLibraryPermissions = async () => {
     }
 
     const result = await MediaLibrary.requestPermissionsAsync(false, MEDIA_PERMISSION_TYPES);
+    logEvent("[MEDIA_PERMISSION]", {
+      action: "request",
+      status: result?.status,
+      granted: hasReadableMediaPermission(result),
+      accessPrivileges: result?.accessPrivileges,
+      canAskAgain: result?.canAskAgain,
+    });
     
     if (hasReadableMediaPermission(result)) {
       return getPermissionPayload(result);
@@ -54,6 +62,7 @@ export const requestMediaLibraryPermissions = async () => {
       message: "Media library permission denied"
     };
   } catch (error) {
+    logError("[MEDIA_PERMISSION]", error, { action: "request" });
     return { 
       granted: false, 
       source: "error",
@@ -70,6 +79,13 @@ export const checkMediaLibraryPermissions = async () => {
   try {
     if (MediaLibrary?.getPermissionsAsync) {
       const result = await MediaLibrary.getPermissionsAsync(false, MEDIA_PERMISSION_TYPES);
+      logEvent("[MEDIA_PERMISSION]", {
+        action: "check",
+        status: result?.status,
+        granted: hasReadableMediaPermission(result),
+        accessPrivileges: result?.accessPrivileges,
+        canAskAgain: result?.canAskAgain,
+      });
       return getPermissionPayload(result);
     }
 
@@ -79,6 +95,7 @@ export const checkMediaLibraryPermissions = async () => {
       canAskAgain: true
     };
   } catch (error) {
+    logError("[MEDIA_PERMISSION]", error, { action: "check" });
     return { 
       granted: false, 
       source: "error",

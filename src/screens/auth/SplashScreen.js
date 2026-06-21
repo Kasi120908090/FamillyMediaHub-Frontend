@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import { FamilyHeroIllustration } from "../../components/auth/FlowPrimitives";
 import { useProfile } from "../../context/ProfileContext";
+import { logEvent } from "../../utils/logger";
 
 /**
  * SplashScreen - Persistent Login Entry Point
@@ -29,12 +30,16 @@ export default function SplashScreen({ navigation }) {
   useEffect(() => {
     // Still bootstrapping, don't navigate yet
     if (isBootstrapping) {
-      console.log("[SplashScreen] Bootstrapping session...");
+      logEvent("[USE_EFFECT_TRIGGERED]", {
+        screen: "SplashScreen",
+        isBootstrapping,
+      });
       return;
     }
 
     // Bootstrap complete, determine route based on auth state
-    console.log("[SplashScreen] Bootstrap complete", {
+    logEvent("[AUTH_STATE_CHANGED]", {
+      screen: "SplashScreen",
       isAuthenticated,
       hasUser: !!currentUser?.id,
       userId: currentUser?.id,
@@ -46,12 +51,16 @@ export default function SplashScreen({ navigation }) {
     if (isAuthenticated && currentUser?.id) {
       // Valid session exists - go to main app
       targetRoute = "MainTabs";
-      console.log("[SplashScreen] ✅ Session valid, routing to MainTabs");
+      logEvent("[NAVIGATE_HOME]", { from: "SplashScreen" });
     } else {
       // No session or invalid - go to login
-      console.log("[SplashScreen] ❌ No valid session, routing to Welcome");
+      logEvent("[NAVIGATE_LOGIN]", { from: "SplashScreen" });
     }
 
+    logEvent("[NAVIGATION_RESET]", {
+      from: "SplashScreen",
+      to: targetRoute,
+    });
     navigation.reset({
       index: 0,
       routes: [{ name: targetRoute }],

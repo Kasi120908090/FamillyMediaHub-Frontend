@@ -1,7 +1,7 @@
 import React from "react";
 import {
   ActivityIndicator,
-  Easing,
+  Platform,
   StyleSheet,
   useWindowDimensions,
   View,
@@ -185,6 +185,10 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
   const tabRenderCount = React.useRef(0);
   const tabSwitchRef = React.useRef(null);
   const isSwipeRef = React.useRef(false);
+  const swipeResetTimerRef = React.useRef(null);
+  const touchResetTimerRef = React.useRef(null);
+  const latestIndexRef = React.useRef(index);
+  const targetIndex = React.useMemo(() => getMediaRouteIndex(targetMediaTab), [targetMediaTab]);
   
   // Gesture tracking to prevent vertical scrolls from triggering horizontal swipes
   // Issue: Users accidentally switch tabs when scrolling vertically
@@ -203,32 +207,49 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
   React.useEffect(() => {
     swipeEnabledRef.current = swipeEnabledState;
   }, [swipeEnabledState]);
+
+  React.useEffect(() => {
+    latestIndexRef.current = index;
+  }, [index]);
   
   const openMenu = React.useCallback(() => setMenuVisible(true), []);
   const closeMenu = React.useCallback(() => setMenuVisible(false), []);
 
   tabRenderCount.current += 1;
 
+  console.log("MediaTabs Render", {
+    index,
+    targetMediaTab,
+    params: route.params,
+  });
+
   React.useEffect(() => {
     console.log("[Perf] MediaTabs mounted", { renderCount: tabRenderCount.current, initialTab: targetMediaTab });
-    return () => console.log("[Perf] MediaTabs unmounted", { finalTab: routes[index]?.key });
-  }, []);
-
-
+    return () => {
+      if (swipeResetTimerRef.current) {
+        clearTimeout(swipeResetTimerRef.current);
+      }
+      if (touchResetTimerRef.current) {
+        clearTimeout(touchResetTimerRef.current);
+      }
+      console.log("[Perf] MediaTabs unmounted", { finalTab: routes[latestIndexRef.current]?.key });
+    };
+  }, [routes]);
 
   React.useEffect(() => {
-    const nextIndex = getMediaRouteIndex(targetMediaTab);
-    setIndex((currentIndex) => {
-      if (currentIndex === nextIndex) {
-        return currentIndex;
-      }
-      // Params-driven change (from BottomNav or setParams): disable animation
-      if (!isSwipeRef.current) {
-        setAnimationEnabled(false);
-      }
-      return nextIndex;
-    });
-  }, [targetMediaTab]);
+    if (targetIndex === index) {
+      return;
+    }
+
+    console.log("targetMediaTab effect", { targetMediaTab, index, targetIndex });
+
+    // Params-driven change: disable animation
+    if (!isSwipeRef.current) {
+      setAnimationEnabled(false);
+    }
+
+    setIndex(targetIndex);
+  }, [index, targetIndex, targetMediaTab]);
 
   React.useEffect(() => {
     const nextKey = routes[index]?.key || "Gallery";
@@ -240,20 +261,21 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
   const handleIndexChange = React.useCallback(
     (nextIndex) => {
       const nextRoute = MEDIA_ROUTES[nextIndex]?.key || "Gallery";
-      const currentRoute = routes[index]?.key || "Gallery";
-      console.log("[Perf] Tab change requested", { from: currentRoute, to: nextRoute, currentIndex: index, nextIndex });
-      tabSwitchRef.current = `${currentRoute}->${nextRoute}-${Date.now()}`;
-      // Mark this as a swipe gesture
+      if (nextIndex === index) {
+        return;
+      }
       isSwipeRef.current = true;
       setAnimationEnabled(true);
       setIndex(nextIndex);
       navigation.setParams({ mediaTab: nextRoute });
-      // Reset swipe flag after a brief delay
-      setTimeout(() => {
+      if (swipeResetTimerRef.current) {
+        clearTimeout(swipeResetTimerRef.current);
+      }
+      swipeResetTimerRef.current = setTimeout(() => {
         isSwipeRef.current = false;
       }, 50);
     },
-    [navigation, index, routes]
+    [index, navigation]
   );
 
   const sceneProps = React.useMemo(
@@ -287,8 +309,50 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
     [loadedRoutes, sceneProps, index]
   );
 
+  const handleTabViewTouchStart = React.useCallback((e) => {
+    const { pageX, pageY } = e.nativeEvent;
+    gestureStateRef.current = {
+      startX: pageX,
+      startY: pageY,
+      currentX: pageX,
+      currentY: pageY,
+      isVerticalScroll: false,
+    };
+  }, []);
+
+  const handleTabViewTouchMove = React.useCallback((e) => {
+    const { pageX, pageY } = e.nativeEvent;
+    const { startX, startY, isVerticalScroll } = gestureStateRef.current;
+    if (isVerticalScroll) return;
+
+    const dx = Math.abs(pageX - startX);
+    const dy = Math.abs(pageY - startY);
+
+    if (dy > dx * 1.5 && dy > 10) {
+      gestureStateRef.current.isVerticalScroll = true;
+      if (swipeEnabledRef.current) setSwipeEnabledState(false);
+    } else if (dx > dy * 1.5 && dx > 30) {
+      if (!swipeEnabledRef.current) setSwipeEnabledState(true);
+    }
+  }, []);
+
+  const handleTabViewTouchEnd = React.useCallback(() => {
+    if (touchResetTimerRef.current) {
+      clearTimeout(touchResetTimerRef.current);
+    }
+    touchResetTimerRef.current = setTimeout(() => {
+      setSwipeEnabledState((current) => (current ? current : true));
+      gestureStateRef.current.isVerticalScroll = false;
+    }, 100);
+  }, []);
+
   return (
-    <View style={[styles.mainScreen, { backgroundColor: theme.background }]}>
+    <View 
+      style={[styles.mainScreen, { backgroundColor: theme.background }]}
+      onTouchStart={handleTabViewTouchStart}
+      onTouchMove={handleTabViewTouchMove}
+      onTouchEnd={handleTabViewTouchEnd}
+    >
       <TabView
         navigationState={{ index, routes }}
         renderScene={renderScene}
@@ -298,7 +362,7 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
         lazy
         lazyPreloadDistance={0}
         renderLazyPlaceholder={() => <View style={styles.scene} />}
-        swipeEnabled={true}
+        swipeEnabled={swipeEnabledState}
         animationEnabled={animationEnabled}
         style={styles.scene}
       />
@@ -315,14 +379,7 @@ function MainTabs() {
       headerShown: false,
       lazy: true,
       freezeOnBlur: true,
-      animation: "shift",
-      transitionSpec: {
-        animation: "timing",
-        config: {
-          duration: 170,
-          easing: Easing.out(Easing.cubic),
-        },
-      },
+      animation: "none",
     }),
     []
   );
@@ -371,10 +428,17 @@ export default function StackNavigator() {
         return {
           headerShown: false,
           gestureEnabled: !noSwipeBackScreens.includes(route.name),
-          animation: isVerticalScreen ? "slide_from_bottom" : "slide_from_right",
+          animation: isVerticalScreen
+            ? "slide_from_bottom"
+            : Platform.select({
+                ios: "slide_from_right",
+                android: "fade_from_bottom",
+                default: "slide_from_right",
+              }),
           animationDuration: isVerticalScreen ? 240 : 220,
           fullScreenGestureEnabled: !noSwipeBackScreens.includes(route.name),
           freezeOnBlur: true,
+          contentStyle: { backgroundColor: "#F5F6FA" },
         };
       }}
     >

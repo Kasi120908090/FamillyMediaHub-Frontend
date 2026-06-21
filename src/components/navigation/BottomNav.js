@@ -1,18 +1,29 @@
-import React, { memo, useCallback, useMemo, useState } from "react";
-import { Alert, Modal, View, Text, StyleSheet, TouchableOpacity, Pressable } from "react-native";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, Animated, View, Text, StyleSheet, TouchableOpacity } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useNavigation } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { softShadow } from "../media/MediaDesign";
+import { FloatingUploadButton, UploadActionSheet } from "../upload";
+
+const triggerSelectionFeedback = () => {
+  try {
+    const optionalRequire = eval("require");
+    const Haptics = optionalRequire("expo-haptics");
+    Haptics?.selectionAsync?.();
+  } catch {
+    // Haptics are optional; navigation should stay instant when unavailable.
+  }
+};
 
 const tabs = [
   { id: "Gallery", icon: "images-outline", activeIcon: "images", label: "Gallery" },
   { id: "Images", icon: "image-outline", activeIcon: "image", label: "Images" },
   { id: "Videos", icon: "videocam-outline", activeIcon: "videocam", label: "Videos" },
   { id: "Files", icon: "folder-outline", activeIcon: "folder", label: "Files" },
-  { id: "BackupSettings", icon: "cloud-upload-outline", activeIcon: "cloud-upload", label: "Back up" },
+  { id: "BackupSettings", icon: "cloud-upload-outline", activeIcon: "cloud-upload", label: "Backup" },
 ];
 
 const mediaTabIds = new Set(["Gallery", "Images", "Videos", "Files"]);
@@ -38,10 +49,21 @@ const NavTabButton = memo(function NavTabButton({
   theme,
   isOnGalleryRoute,
 }) {
+  const activeProgress = useRef(new Animated.Value(isActive ? 1 : 0)).current;
+
+  useEffect(() => {
+    Animated.spring(activeProgress, {
+      toValue: isActive ? 1 : 0,
+      damping: 17,
+      stiffness: 220,
+      mass: 0.75,
+      useNativeDriver: true,
+    }).start();
+  }, [activeProgress, isActive]);
+
   const handlePress = useCallback(() => {
     if (!isActive) {
-      // For media tabs, use setParams to jump directly without animation if already on Gallery
-      // Otherwise switch to the Gallery tab and pass mediaTab.
+      triggerSelectionFeedback();
       if (mediaTabIds.has(tab.id)) {
         if (isOnGalleryRoute) {
           navigation.setParams({ mediaTab: tab.id });
@@ -54,25 +76,42 @@ const NavTabButton = memo(function NavTabButton({
     }
   }, [isActive, navigation, tab.id, isOnGalleryRoute]);
 
+  const scale = activeProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [1, 1.06],
+  });
+  const translateY = activeProgress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, -2],
+  });
+
   return (
     <TouchableOpacity
-      style={[styles.navItem, isActive && { backgroundColor: theme.iconBg }]}
+      style={styles.navItem}
       onPress={handlePress}
       activeOpacity={0.82}
     >
-      <Ionicons
-        name={isActive ? tab.activeIcon : tab.icon}
-        size={21}
-        color={isActive ? theme.primary : theme.subText}
-      />
-      <Text
+      <Animated.View
         style={[
-          styles.navText,
-          { color: isActive ? theme.primary : theme.subText },
+          styles.navPill,
+          isActive && { backgroundColor: theme.iconBg },
+          { transform: [{ scale }, { translateY }] },
         ]}
       >
-        {tab.label}
-      </Text>
+        <Ionicons
+          name={isActive ? tab.activeIcon : tab.icon}
+          size={21}
+          color={isActive ? theme.primary : theme.subText}
+        />
+        <Text
+          style={[
+            styles.navText,
+            { color: isActive ? theme.primary : theme.subText },
+          ]}
+        >
+          {tab.label}
+        </Text>
+      </Animated.View>
     </TouchableOpacity>
   );
 });
@@ -97,14 +136,17 @@ const BottomNav = memo(function BottomNav({ activeTab, navigation: tabNavigation
       styles.bottomNav,
       softShadow,
       {
-        backgroundColor: theme.tabBar,
-        paddingBottom: Math.max(insets.bottom, 8),
+        backgroundColor: theme.isDark ? "#111827" : "#ffffff",
+        bottom: Math.max(insets.bottom, 10),
       },
     ],
-    [insets.bottom, theme.tabBar]
+    [insets.bottom, theme.isDark]
   );
 
-  const openUploadOptions = useCallback(() => setUploadOptionsVisible(true), []);
+  const openUploadOptions = useCallback(() => {
+    triggerSelectionFeedback();
+    setUploadOptionsVisible(true);
+  }, []);
   const closeUploadOptions = useCallback(() => setUploadOptionsVisible(false), []);
   const handleUploadOption = useCallback(
     (category) => {
@@ -118,9 +160,6 @@ const BottomNav = memo(function BottomNav({ activeTab, navigation: tabNavigation
     },
     [canManageMedia, closeUploadOptions, navigation]
   );
-  const handleImageUpload = useCallback(() => handleUploadOption("image"), [handleUploadOption]);
-  const handleVideoUpload = useCallback(() => handleUploadOption("video"), [handleUploadOption]);
-  const handleFileUpload = useCallback(() => handleUploadOption("file"), [handleUploadOption]);
 
   return (
     <>
@@ -143,125 +182,66 @@ const BottomNav = memo(function BottomNav({ activeTab, navigation: tabNavigation
       </View>
 
       {showUploadShortcut ? (
-        <View style={[styles.centerButtonWrapper, softShadow]}>
-          <Pressable
-            style={({ pressed }) => [
-              styles.centerButton,
-              { backgroundColor: theme.primary },
-              !canManageMedia && styles.navItemDisabled,
-              pressed && styles.centerButtonPressed,
-            ]}
-            onPress={openUploadOptions}
-            hitSlop={10}
-          >
-            <Ionicons name="add" size={26} color="#fff" />
-          </Pressable>
-        </View>
+        <FloatingUploadButton
+          bottom={Math.max(insets.bottom + 86, 96)}
+          color={theme.primary}
+          disabled={!canManageMedia}
+          onPress={openUploadOptions}
+        />
       ) : null}
 
-      <Modal visible={uploadOptionsVisible} transparent animationType="fade" onRequestClose={closeUploadOptions}>
-        <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={closeUploadOptions} />
-        <View style={[styles.modalContent, { backgroundColor: theme.surface }]}>
-          <Text style={[styles.modalTitle, { color: theme.text }]}>Upload</Text>
-          <TouchableOpacity style={styles.optionRow} onPress={handleImageUpload}> 
-            <Ionicons name="image-outline" size={22} color={theme.primary} />
-            <Text style={[styles.optionLabel, { color: theme.text }]}>Image</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.optionRow} onPress={handleVideoUpload}> 
-            <Ionicons name="videocam-outline" size={22} color={theme.primary} />
-            <Text style={[styles.optionLabel, { color: theme.text }]}>Video</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.optionRow} onPress={handleFileUpload}> 
-            <Ionicons name="document-outline" size={22} color={theme.primary} />
-            <Text style={[styles.optionLabel, { color: theme.text }]}>File</Text>
-          </TouchableOpacity>
-        </View>
-      </Modal>
+      <UploadActionSheet
+        visible={uploadOptionsVisible}
+        disabled={!canManageMedia}
+        onClose={closeUploadOptions}
+        onSelect={handleUploadOption}
+      />
     </>
   );
 });
 
 const styles = StyleSheet.create({
   bottomNav: {
+    position: "absolute",
+    left: 14,
+    right: 14,
     flexDirection: "row",
     justifyContent: "space-around",
     alignItems: "center",
-    marginHorizontal: 0,
-    marginBottom: 0,
-    paddingHorizontal: 5,
-    paddingTop: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 8,
     backgroundColor: "#fff",
-    borderRadius: 14,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.58)",
+    shadowColor: "#111827",
+    shadowOpacity: 0.14,
+    shadowRadius: 20,
+    shadowOffset: { width: 0, height: 10 },
+    elevation: 14,
+    zIndex: 40,
   },
   navItem: {
     flex: 1,
-    minHeight: 50,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 10,
-    gap: 2,
-  },
-  centerButtonWrapper: {
-    position: "absolute",
-    right: 22,
-    bottom: 86,
-    width: 54,
-    height: 54,
+    minHeight: 54,
     alignItems: "center",
     justifyContent: "center",
   },
-  centerButton: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  centerButtonPressed: {
-    transform: [{ scale: 0.94 }],
-    opacity: 0.9,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.35)",
-  },
-  modalContent: {
-    position: "absolute",
-    left: 20,
-    right: 20,
-    bottom: 90,
+  navPill: {
+    minWidth: 58,
+    minHeight: 48,
+    paddingHorizontal: 8,
     borderRadius: 18,
-    padding: 18,
-    shadowColor: "#000",
-    shadowOpacity: 0.16,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 10 },
-    elevation: 10,
-  },
-  modalTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    marginBottom: 12,
-  },
-  optionRow: {
-    flexDirection: "row",
     alignItems: "center",
-    paddingVertical: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: "rgba(0,0,0,0.08)",
-    gap: 12,
-  },
-  optionLabel: {
-    fontSize: 15,
-    fontWeight: "600",
-    marginLeft: 10,
+    justifyContent: "center",
+    gap: 2,
   },
   navItemDisabled: {
     opacity: 0.55,
   },
   navText: {
     fontSize: 9,
-    fontWeight: "700",
+    fontWeight: "800",
   },
 });
 

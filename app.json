@@ -6,7 +6,7 @@
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
-    "newArchEnabled": false,
+    "newArchEnabled": true,
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
@@ -14,16 +14,22 @@
     },
     "ios": {
       "supportsTablet": true,
+      "bundleIdentifier": "com.pratap2.familymediahub",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Family Media Hub scans your photos and videos for LAN backup.",
         "NSPhotoLibraryAddUsageDescription": "Family Media Hub may save restored media or generated thumbnails to your photo library.",
+        "NSLocalNetworkUsageDescription": "Family Media Hub connects to your family media server on the local network for uploads and video playback.",
         "NSDocumentsFolderUsageDescription": "Family Media Hub needs document access to upload and sync files from your device.",
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true,
+          "NSAllowsLocalNetworking": true
+        },
         "LSSupportsOpeningDocumentsInPlace": true,
         "UIFileSharingEnabled": true,
         "UIBackgroundModes": [
-          "fetch",
-          "processing"
-        ]
+          "fetch"
+        ],
+        "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
@@ -34,7 +40,15 @@
         "READ_MEDIA_IMAGES",
         "READ_MEDIA_VIDEO",
         "READ_EXTERNAL_STORAGE",
-        "ACCESS_MEDIA_LOCATION"
+        "ACCESS_MEDIA_LOCATION",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
+        "android.permission.READ_MEDIA_AUDIO",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
       ],
       "usesCleartextTraffic": true,
       "adaptiveIcon": {
@@ -56,7 +70,13 @@
           "savePhotosPermission": "Family Media Hub may save restored media to your library."
         }
       ],
-      "expo-audio"
-    ]
+      "expo-audio",
+      "expo-asset"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "27ae6b20-1e84-482b-b93c-493da0a0f692"
+      }
+    }
   }
 }

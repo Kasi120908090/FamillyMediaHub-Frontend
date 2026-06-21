@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Animated,
   Modal,
@@ -7,6 +7,8 @@ import {
   Text,
   TouchableOpacity,
   View,
+  useWindowDimensions,
+  Platform,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useNavigation } from "@react-navigation/native";
@@ -16,46 +18,28 @@ import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { isChildAccount, isParentAdmin } from "../../utils/auth";
 
-const menuItems = [
+const MENU_SECTIONS = [
   {
-    icon: "images",
-    iconColor: "#3B82F6",
-    iconBg: "#EAF1FF",
-    title: "Albums",
-    route: "Gallery",
+    label: "MEDIA",
+    items: [
+      { id: "Gallery", icon: "images", color: "#3B82F6", title: "All Media", route: "Gallery" },
+      { id: "Images", icon: "image", color: "#14B8A6", title: "Images", route: "Gallery", params: { mediaTab: "Images" } },
+      { id: "Videos", icon: "videocam", color: "#F97316", title: "Videos", route: "Gallery", params: { mediaTab: "Videos" } },
+      { id: "Files", icon: "folder", color: "#22C55E", title: "Documents", route: "Gallery", params: { mediaTab: "Files" } },
+    ],
   },
   {
-    icon: "people",
-    iconColor: "#FB923C",
-    iconBg: "#FFF0E5",
-    title: "People",
+    label: "TOOLS",
+    items: [
+      { id: "Backup", icon: "cloud-upload", color: "#8B5CF6", title: "Cloud Backup", route: "BackupSettings" },
+      { id: "Recycle", icon: "trash", color: "#6366F1", title: "Recycle Bin", route: "RecycleBin" },
+    ],
   },
   {
-    icon: "location",
-    iconColor: "#8B5CF6",
-    iconBg: "#F1EAFF",
-    title: "Places",
-  },
-  {
-    icon: "lock-closed",
-    iconColor: "#22C55E",
-    iconBg: "#E8FAEF",
-    title: "Vault",
-  },
-  {
-    icon: "heart",
-    iconColor: "#EC4899",
-    iconBg: "#FDEAF4",
-    title: "Favorites",
-    route: "Gallery",
-    params: { mediaTab: "Images" },
-  },
-  {
-    icon: "trash",
-    iconColor: "#6366F1",
-    iconBg: "#EEF2FF",
-    title: "Recycle Bin",
-    route: "RecycleBin",
+    label: "SYSTEM",
+    items: [
+      { id: "Settings", icon: "settings", color: "#64748B", title: "Preferences", route: "Appearance" },
+    ],
   },
 ];
 
@@ -69,27 +53,46 @@ const getProfileRelation = (user, selectedChild) =>
   selectedChild?.role ||
   "Member";
 
-const DRAWER_WIDTH = 330;
-
 function MenuDrawer({ visible, onClose }) {
+  const { width: windowWidth } = useWindowDimensions();
   const navigation = useNavigation();
-  const {
-    currentUser,
-    profile,
-    selectedChild,
-    logout,
-  } = useProfile();
+  const { currentUser, profile, selectedChild, logout } = useProfile();
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
-  const translateX = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
 
+  // Modal state management for exit animations
+  const [modalVisible, setModalVisible] = useState(visible);
+  const animValue = useRef(new Animated.Value(0)).current;
+
+  const DRAWER_WIDTH = useMemo(() => Math.min(windowWidth * 0.82, 320), [windowWidth]);
+
+  // Animation cleanup on unmount
   useEffect(() => {
-    Animated.timing(translateX, {
-      toValue: visible ? 0 : -DRAWER_WIDTH,
-      duration: 220,
-      useNativeDriver: true,
-    }).start();
-  }, [translateX, visible]);
+    return () => animValue.stopAnimation();
+  }, [animValue]);
+
+  // Synchronize internal visibility with animation
+  useEffect(() => {
+    if (visible) {
+      setModalVisible(true);
+      Animated.spring(animValue, {
+        toValue: 1,
+        damping: 22,
+        stiffness: 170,
+        mass: 0.9,
+        useNativeDriver: true,
+      }).start();
+    } else {
+      Animated.spring(animValue, {
+        toValue: 0,
+        damping: 26,
+        stiffness: 200,
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) setModalVisible(false);
+      });
+    }
+  }, [animValue, visible]);
 
   const profileSubtitle = useMemo(() => {
     if (isParentAdmin(currentUser)) {
@@ -143,11 +146,26 @@ function MenuDrawer({ visible, onClose }) {
     });
   }, [logout, navigation, onClose]);
 
+  const translateX = animValue.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-DRAWER_WIDTH, 0],
+  });
+
+  const scale = animValue.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.98, 1], // As requested
+  });
+
+  const backdropOpacity = animValue.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 1],
+  });
+
   return (
     <Modal
       animationType="none"
       transparent
-      visible={visible}
+      visible={modalVisible}
       onRequestClose={onClose}
       statusBarTranslucent
       presentationStyle="overFullScreen"
@@ -155,8 +173,20 @@ function MenuDrawer({ visible, onClose }) {
       <View style={styles.overlay}>
         <Animated.View
           style={[
+            StyleSheet.absoluteFill,
+            { backgroundColor: "rgba(0,0,0,0.28)", opacity: backdropOpacity },
+          ]}
+        />
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+
+        <Animated.View
+          style={[
             styles.drawer,
-            { backgroundColor: theme.surface, transform: [{ translateX }], height: '100%' },
+            {
+              backgroundColor: theme.surface,
+              width: DRAWER_WIDTH,
+              transform: [{ translateX }, { scale }],
+            },
           ]}
         >
           <View style={[styles.header, { paddingTop: insets.top + 8 }]}>
@@ -164,7 +194,10 @@ function MenuDrawer({ visible, onClose }) {
               <Ionicons name="close" size={20} color={theme.primary} />
             </TouchableOpacity>
             <View style={styles.iconButton} />
-            <TouchableOpacity style={styles.iconButton}>
+            <TouchableOpacity 
+              style={styles.iconButton}
+              onPress={() => handleRoutePress("Notifications")}
+            >
               <Ionicons name="notifications-outline" size={18} color={theme.primary} />
             </TouchableOpacity>
           </View>
@@ -174,53 +207,48 @@ function MenuDrawer({ visible, onClose }) {
             onPress={handleProfilePress}
             activeOpacity={0.86}
           >
-            <ThemedAvatar
-              uri={profile.image}
-              name={profile.name}
-              style={styles.profileImage}
-            />
+            <ThemedAvatar uri={profile.image} name={profile.name} style={styles.profileImage} />
             <View style={styles.profileText}>
               <Text style={[styles.profileName, { color: theme.text }]}>{profile.name}</Text>
               <Text style={[styles.profileEmail, { color: theme.subText }]}>{profileSubtitle}</Text>
             </View>
           </TouchableOpacity>
 
-          <View style={styles.menuGroup}>
-            {menuItems.map((item) => (
-              <TouchableOpacity
-                key={item.title}
-                style={styles.menuItem}
-                onPress={() => handleRoutePress(item.route, item.params)}
-              >
-                <View
-                  style={[styles.menuIcon, { backgroundColor: theme.iconBg }]}
-                >
-                  <Ionicons
-                    name={item.icon}
-                    size={18}
-                    color={item.iconColor}
-                  />
+          <View style={styles.menuContainer}>
+            {MENU_SECTIONS.map((section) => (
+              <View key={section.label} style={styles.menuSection}>
+                <Text style={[styles.sectionLabel, { color: theme.subText }]}>{section.label}</Text>
+                <View style={styles.menuGroup}>
+                  {section.items.map((item) => (
+                    <TouchableOpacity
+                      key={item.id}
+                      style={styles.menuItem}
+                      onPress={() => handleRoutePress(item.route, item.params)}
+                      activeOpacity={0.65}
+                    >
+                      <View
+                        style={[styles.menuIcon, { backgroundColor: `${item.color}15` }]}
+                      >
+                        <Ionicons name={item.icon} size={18} color={item.color} />
+                      </View>
+                      <View style={styles.menuText}>
+                        <Text style={[styles.menuTitle, { color: theme.text }]}>{item.title}</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={14} color={theme.subText} />
+                    </TouchableOpacity>
+                  ))}
                 </View>
-                <View style={styles.menuText}>
-                  <Text style={[styles.menuTitle, { color: theme.text }]}>{item.title}</Text>
-                </View>
-                <Ionicons name="chevron-forward" size={16} color={theme.subText} />
-              </TouchableOpacity>
+              </View>
             ))}
           </View>
 
-          <View style={styles.spacer} />
-
-          <TouchableOpacity
-            style={styles.signOutButton}
-            onPress={handleSignOut}
-          >
+          <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, 20) }]}>
+            <TouchableOpacity style={styles.signOutButton} onPress={handleSignOut}>
             <Ionicons name="log-out" size={16} color="#EF4444" />
             <Text style={styles.signOutText}>Sign Out</Text>
           </TouchableOpacity>
+          </View>
         </Animated.View>
-
-        <Pressable style={styles.scrim} onPress={onClose} />
       </View>
     </Modal>
   );
@@ -235,21 +263,26 @@ const styles = StyleSheet.create({
   },
 
   drawer: {
-    width: "58%",
-    maxWidth: 330,
-    minWidth: 230,
+    height: "100%",
     backgroundColor: "#fff",
     paddingHorizontal: 22,
-    paddingBottom: 18,
-    shadowColor: "#000",
-    shadowOpacity: 0.12,
-    shadowRadius: 18,
-    elevation: 12,
-  },
-
-  scrim: {
-    flex: 1,
-    backgroundColor: "rgba(16,20,69,0.22)",
+    borderTopRightRadius: 30,
+    borderBottomRightRadius: 30,
+    overflow: "hidden",
+    ...Platform.select({
+      ios: {
+        shadowColor: "#000",
+        shadowOpacity: 0.12,
+        shadowRadius: 20,
+        shadowOffset: {
+          width: 0,
+          height: 6,
+        },
+      },
+      android: {
+        elevation: 20,
+      },
+    }),
   },
 
   header: {
@@ -268,17 +301,11 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
 
-  headerTitle: {
-    fontSize: 16,
-    fontWeight: "700",
-    color: "#111827",
-  },
-
   profileCard: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "transparent",
-    borderRadius: 0,
+    backgroundColor: "rgba(99,102,241,0.05)", // Refined opacity
+    borderRadius: 18,
     padding: 12,
     gap: 12,
     marginBottom: 22,
@@ -306,46 +333,39 @@ const styles = StyleSheet.create({
     marginTop: 2,
   },
 
+  menuContainer: {
+    flex: 1, // Allows menu to scroll if content is long
+  },
+
+  menuSection: {
+    marginBottom: 20,
+  },
+
+  sectionLabel: {
+    fontSize: 9,
+    fontWeight: "800",
+    letterSpacing: 1.2,
+    marginBottom: 8,
+    marginLeft: 4,
+    textTransform: "uppercase",
+  },
+
   menuGroup: {
     gap: 6,
-  },
-
-  accountList: {
-    marginTop: -12,
-    marginBottom: 18,
-    gap: 4,
-  },
-
-  accountRow: {
-    minHeight: 56,
-    borderRadius: 12,
-    paddingHorizontal: 10,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-
-  accountImage: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-  },
-
-  accountName: {
-    fontSize: 13,
-    fontWeight: "700",
   },
 
   menuItem: {
     flexDirection: "row",
     alignItems: "center",
-    minHeight: 52,
+    minHeight: 48, // Slightly reduced height for better density
+    borderRadius: 16,
+    paddingHorizontal: 8, // Adjusted padding
   },
 
   menuIcon: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 32, // Adjusted size
+    height: 32, // Adjusted size
+    borderRadius: 12, // Adjusted radius
     alignItems: "center",
     justifyContent: "center",
     marginRight: 14,
@@ -356,103 +376,18 @@ const styles = StyleSheet.create({
   },
 
   menuTitle: {
-    fontSize: 13,
+    fontSize: 14, // Slightly increased font size
     fontWeight: "700",
     color: "#111827",
   },
 
-  menuSubtitle: {
-    fontSize: 11,
-    color: "#6B7280",
-    marginTop: 2,
-  },
-
-  divider: {
-    height: 1,
-    backgroundColor: "#F1F5F9",
-    marginVertical: 18,
-  },
-
-  settingsIcon: {
-    backgroundColor: "#F3F4F6",
-  },
-
-  spacer: {
-    flex: 1,
-    minHeight: 18,
-  },
-
-  storageCard: {
-    backgroundColor: "#EEF4FF",
-    borderRadius: 12,
-    padding: 14,
-    marginBottom: 12,
-  },
-
-  storageRow: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 10,
-  },
-
-  storageTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-
-  storageTitle: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#111827",
-  },
-
-  storageText: {
-    fontSize: 11,
-    color: "#374151",
-  },
-
-  progressTrack: {
-    height: 7,
-    backgroundColor: "#D8E5FF",
-    borderRadius: 6,
-    overflow: "hidden",
-    marginBottom: 8,
-  },
-
-  progressFill: {
-    width: "85%",
-    height: "100%",
-    backgroundColor: "#6366F1",
-  },
-
-  storageFooter: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-  },
-
-  storageSub: {
-    fontSize: 11,
-    color: "#6B7280",
-  },
-
-  upgradeButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-
-  upgradeText: {
-    fontSize: 11,
-    color: "#3B82F6",
-    fontWeight: "600",
+  footer: {
+    paddingTop: 12,
   },
 
   signOutButton: {
     minHeight: 48,
-    borderRadius: 8,
+    borderRadius: 16, // More rounded
     backgroundColor: "#FEF2F2",
     flexDirection: "row",
     alignItems: "center",

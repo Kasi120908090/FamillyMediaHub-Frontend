@@ -155,7 +155,7 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
       ipAddress: null,
       subnet: null,
       status: found ? "found" : "not-found",
-      message: found ? "" : `Backend not found at ${CONFIGURED_BASE_URL}`,
+      message: found ? "" : `Device not found at ${CONFIGURED_BASE_URL}`,
     };
   }
 
@@ -169,7 +169,7 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
       ipAddress,
       subnet: null,
       status: "not-found",
-      message: "Backend not found on this Wi-Fi",
+      message: "Device not found on this Network",
     };
   }
 
@@ -190,7 +190,7 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
     ipAddress,
     subnet: subnetPrefix,
     status: foundBaseUrl ? "found" : "not-found",
-    message: foundBaseUrl ? "" : "Backend not found on this Wi-Fi",
+    message: foundBaseUrl ? "" : "Device not found on this Network",
   };
 };
 
@@ -204,7 +204,7 @@ export const watchBackendNetworkChanges = (onChange, onScanning, onProgress) => 
           baseUrl: null,
           subnet: null,
           status: "not-found",
-          message: "Backend not found on this Wi-Fi",
+          message: "Device not found on this Network",
         });
       });
   });

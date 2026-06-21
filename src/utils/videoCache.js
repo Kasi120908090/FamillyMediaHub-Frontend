@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as FileSystem from "expo-file-system/legacy";
 
 const VIDEO_CACHE_DIR = `${FileSystem.cacheDirectory || ""}family-video-cache/`;
@@ -101,7 +101,7 @@ const emitMetric = (metric, onMetric) => {
   return nextStats;
 };
 
-export const prepareCachedVideoUri = async (sourceUri, { onMetric } = {}) => {
+export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote = true } = {}) => {
   if (!sourceUri) {
     return emitMetric(
       {
@@ -124,6 +124,20 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric } = {}) => {
         validationMs: 0,
         downloadMs: 0,
         localSource: true,
+      },
+      onMetric
+    );
+  }
+
+  if (cacheRemote === false) {
+    return emitMetric(
+      {
+        sourceUri,
+        uri: sourceUri,
+        cacheHit: false,
+        validationMs: 0,
+        downloadMs: 0,
+        cacheBypassed: true,
       },
       onMetric
     );
@@ -247,11 +261,16 @@ export const getVideoCacheStats = () => ({
 });
 
 export default function useCachedVideoUri(sourceUri, options) {
+  const optionsRef = useRef(options);
   const [state, setState] = useState({
     uri: sourceUri || null,
     loading: false,
     metric: null,
   });
+
+  useEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
 
   useEffect(() => {
     let active = true;
@@ -261,7 +280,39 @@ export default function useCachedVideoUri(sourceUri, options) {
 
     if (!sourceUri) {
       console.log("sourceUri is null/empty - setting state to null");
-      setState({ uri: null, loading: false, metric: null });
+      setState((previous) => {
+        if (previous.uri === null && previous.loading === false && previous.metric === null) {
+          return previous;
+        }
+        return { uri: null, loading: false, metric: null };
+      });
+      console.log("======================================================");
+      return () => {
+        active = false;
+      };
+    }
+
+    const shouldCacheRemote = optionsRef.current?.cacheRemote !== false;
+
+    if (isRemoteUri(sourceUri) && !shouldCacheRemote) {
+      setState((previous) => {
+        if (previous.uri === sourceUri && previous.loading === false) {
+          return previous;
+        }
+        return {
+          uri: sourceUri,
+          loading: false,
+          metric: {
+            sourceUri,
+            uri: sourceUri,
+            cacheHit: false,
+            validationMs: 0,
+            downloadMs: 0,
+            cacheBypassed: true,
+          },
+        };
+      });
+      console.log("Remote video cache bypassed for streaming");
       console.log("======================================================");
       return () => {
         active = false;
@@ -269,23 +320,41 @@ export default function useCachedVideoUri(sourceUri, options) {
     }
 
     console.log("Starting cache preparation for sourceUri");
-    setState((previous) => ({
-      uri: sourceUri,
-      loading: isRemoteUri(sourceUri),
-      metric: null,
-    }));
+    setState((previous) => {
+      if (
+        previous.uri === sourceUri &&
+        previous.loading === isRemoteUri(sourceUri) &&
+        previous.metric === null
+      ) {
+        return previous;
+      }
+      return {
+        uri: sourceUri,
+        loading: isRemoteUri(sourceUri),
+        metric: null,
+      };
+    });
 
-    prepareCachedVideoUri(sourceUri, options).then((metric) => {
+    prepareCachedVideoUri(sourceUri, optionsRef.current).then((metric) => {
       console.log("Cache preparation completed:");
       console.log("  uri:", metric.uri);
       console.log("  cacheHit:", metric.cacheHit);
       console.log("  downloadMs:", metric.downloadMs);
       console.log("  error:", metric.error);
       if (active) {
-        setState({
-          uri: metric.uri || sourceUri,
-          loading: false,
-          metric,
+        setState((previous) => {
+          if (
+            previous.uri === (metric.uri || sourceUri) &&
+            previous.loading === false &&
+            previous.metric === metric
+          ) {
+            return previous;
+          }
+          return {
+            uri: metric.uri || sourceUri,
+            loading: false,
+            metric,
+          };
         });
       }
       console.log("======================================================");

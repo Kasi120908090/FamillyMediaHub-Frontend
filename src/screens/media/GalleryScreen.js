@@ -53,21 +53,16 @@ import { moderateScale } from "../../theme/responsive";
 import { getMediaSource, getMediaUri, prefetchMedia } from "../../utils/media";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
+import { galleryService } from "../../services/gallery";
 
 const GRID_COLUMNS = 3;
 const GRID_GAP = 10;
 
-const getNormalizedCategory = (item) => {
-  const cat = String(item?.category || "").toLowerCase();
-  const mime = String(item?.content_type || "").toLowerCase();
+const getItemFileName = (item) =>
+  String(item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || "");
 
-  if (cat === "images" || cat === "image" || mime.startsWith("image/")) {
-    return "images";
-  }
-  if (cat === "videos" || cat === "video" || mime.startsWith("video/")) {
-    return "videos";
-  }
-  return "files";
+const getNormalizedCategory = (item) => {
+  return galleryService.getCategory(item);
 };
 
 const getMediaItemKey = (item, index, scope = "media") => {
@@ -177,24 +172,19 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
   const insets = useSafeAreaInsets();
   const renderCounter = useRef(0);
   renderCounter.current += 1;
+  const filteredItemsRef = useRef([]);
 
   const onItemsChanged = useCallback(({ viewableItems }) => {
-    if (viewableItems.length > 0) {
-      const lastItem = viewableItems[viewableItems.length - 1];
-      const prefetchIndex = lastItem.index + 1;
-      const itemsToPrefetch = filteredMediaItems.slice(prefetchIndex, prefetchIndex + 10);
-      prefetchMedia(itemsToPrefetch, authToken);
-    }
-  }, [filteredMediaItems, authToken]);
+    if (!viewableItems || viewableItems.length === 0) return;
 
-  useEffect(() => {
-    console.log("[Perf] GalleryScreen mount", {
-      renderCount: renderCounter.current,
-      mediaItemsCount: mediaItems.length,
-      selectedChildId,
-    });
-    return () => console.log("[Perf] GalleryScreen unmount");
-  }, []);
+    const lastItem = viewableItems[viewableItems.length - 1];
+    const prefetchIndex = (lastItem.index ?? 0) + 1;
+    const itemsToPrefetch = filteredItemsRef.current.slice(prefetchIndex, prefetchIndex + 10);
+
+    if (itemsToPrefetch.length === 0) return;
+    prefetchMedia(itemsToPrefetch, authToken);
+  }, [authToken]);
+
   const { theme } = useTheme();
   const { width: windowWidth } = useWindowDimensions();
   const [searchQuery, setSearchQuery] = useState("");
@@ -217,7 +207,10 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
   const exitSelectionMode = useCallback(() => {
     setIsSelectionMode(false);
-    setSelectedIds(new Set());
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      return new Set();
+    });
   }, []);
 
   const enterSelectionMode = useCallback((id) => {
@@ -230,58 +223,16 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
-        if (next.size === 0) setIsSelectionMode(false);
+        if (next.size === 0) {
+          setIsSelectionMode(false);
+          return new Set(); // Ensure identity change if necessary, or return static empty set
+        }
       } else {
         next.add(id);
       }
       return next;
     });
   }, []);
-
-  const selectAll = useCallback(() => {
-    const allIds = filteredMediaItems.map(item => getMediaItemIdentity(item));
-    setSelectedIds(new Set(allIds));
-  }, [filteredMediaItems]);
-
-  const handleBatchDelete = useCallback(() => {
-    const itemsToDelete = filteredMediaItems.filter(item => 
-      selectedIds.has(getMediaItemIdentity(item))
-    );
-    
-    Alert.alert(
-      "Delete Multiple",
-      `Move ${selectedIds.size} items to Recycle Bin?`,
-      [
-        { text: "Cancel", style: "cancel" },
-        { 
-          text: "Delete", 
-          style: "destructive", 
-          onPress: async () => {
-            for (const item of itemsToDelete) {
-              await moveMediaToRecycleBin(item);
-            }
-            exitSelectionMode();
-          } 
-        }
-      ]
-    );
-  }, [filteredMediaItems, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
-
-  const handleBatchShare = useCallback(async () => {
-    const itemsToShare = filteredMediaItems.filter(item => 
-      selectedIds.has(getMediaItemIdentity(item))
-    );
-    const uris = itemsToShare.map(item => getMediaUri(item)).filter(Boolean);
-
-    try {
-      await RNShare.share({
-        message: `Sharing ${uris.length} files from Family Media Hub`,
-        url: Platform.OS === 'ios' ? uris[0] : uris.join('\n'),
-      });
-    } catch (error) {
-      Alert.alert("Error", "Could not share items.");
-    }
-  }, [filteredMediaItems, selectedIds]);
 
   const onRefresh = useCallback(async () => {
     setIsRefreshing(true);
@@ -327,29 +278,66 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
   }, [isChildAccount, mediaItems, sceneReady, selectedChildId]);
 
   const filteredMediaItems = useMemo(() => {
-    const result = scopedMediaItems
-      .filter((item) => {
-        if (!item) return false;
-        const itemDate = getItemDate(item);
-        const isAfterStart = startDate ? itemDate >= getStartOfDay(startDate) : true;
-        const isBeforeEnd = endDate ? itemDate <= getEndOfDay(endDate) : true;
-        return isAfterStart && isBeforeEnd;
-      })
-      .filter((item) => {
-        if (mediaType === "all") return true;
-        return getNormalizedCategory(item) === mediaType;
-      })
-      .filter((item) => {
-        const name = item?.original_file_name || item?.stored_file_name || "";
-        return name.toLowerCase().includes(searchQuery.toLowerCase());
-      })
-      .sort((firstItem, secondItem) =>
-        isDateReversed
-          ? getItemDate(firstItem) - getItemDate(secondItem)
-          : getItemDate(secondItem) - getItemDate(firstItem)
-      );
-    return result;
+    return galleryService.buildGallery(scopedMediaItems, {
+      type: mediaType,
+      searchQuery,
+      startDate: startDate ? getStartOfDay(startDate) : null,
+      endDate: endDate ? getEndOfDay(endDate) : null,
+      reversed: isDateReversed,
+    });
   }, [endDate, mediaType, scopedMediaItems, searchQuery, startDate, isDateReversed]);
+
+  useEffect(() => {
+    filteredItemsRef.current = filteredMediaItems;
+  }, [filteredMediaItems]);
+
+  const selectAll = useCallback(() => {
+    const allIds = filteredMediaItems.map((item) => getMediaItemIdentity(item));
+    setSelectedIds((prev) => {
+      if (prev.size === allIds.length) return prev;
+      return new Set(allIds);
+    });
+  }, [filteredMediaItems]);
+
+  const handleBatchDelete = useCallback(() => {
+    const itemsToDelete = filteredMediaItems.filter((item) =>
+      selectedIds.has(getMediaItemIdentity(item))
+    );
+
+    Alert.alert(
+      "Delete Multiple",
+      `Move ${selectedIds.size} items to Recycle Bin?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            for (const item of itemsToDelete) {
+              await moveMediaToRecycleBin(item);
+            }
+            exitSelectionMode();
+          },
+        },
+      ]
+    );
+  }, [filteredMediaItems, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
+
+  const handleBatchShare = useCallback(async () => {
+    const itemsToShare = filteredMediaItems.filter((item) =>
+      selectedIds.has(getMediaItemIdentity(item))
+    );
+    const uris = itemsToShare.map((item) => getMediaUri(item)).filter(Boolean);
+
+    try {
+      await RNShare.share({
+        message: `Sharing ${uris.length} files from Family Media Hub`,
+        url: Platform.OS === "ios" ? uris[0] : uris.join("\n"),
+      });
+    } catch (error) {
+      Alert.alert("Error", "Could not share items.");
+    }
+  }, [filteredMediaItems, selectedIds]);
 
   const groupedMedia = useMemo(() => {
     const groups = {};
@@ -405,6 +393,15 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
   const imageItems = useMemo(
     () => filteredMediaItems.filter((item) => getNormalizedCategory(item) === "images"),
+    [filteredMediaItems]
+  );
+
+  const galleryViewerItems = useMemo(
+    () =>
+      filteredMediaItems.filter((item) => {
+        const category = getNormalizedCategory(item);
+        return category === "images" || category === "videos";
+      }),
     [filteredMediaItems]
   );
 
@@ -470,68 +467,41 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
   }, [groupedMedia, imageItemIndexMap]);
 
   const openViewer = useCallback(
-    (item, selectedIndex) => {
-      let index = selectedIndex;
+    (item) => {
+      const targetIdentity = getMediaItemIdentity(item);
+      const targetUri = getMediaUri(item);
+      const index = galleryViewerItems.findIndex((currentItem) => {
+        if (currentItem === item) {
+          return true;
+        }
 
-      if (index === undefined || index === null || index < 0) {
-        index = imageItemIndexMap.refMap.get(item);
-      }
+        if (getMediaItemIdentity(currentItem) === targetIdentity) {
+          return true;
+        }
 
-      if (index === undefined || index === null || index < 0) {
-        const itemKey = getMediaItemIdentity(item);
-        index = imageItemIndexMap.identityMap.get(itemKey);
-      }
-
-      if (index === undefined || index === null || index < 0) {
-        const targetUri = getMediaUri(item);
-        index = imageItems.findIndex((currentItem) => {
-          if (currentItem === item) {
-            return true;
-          }
-
-          try {
-            if (targetUri && getMediaUri(currentItem) === targetUri) {
-              return true;
-            }
-          } catch (e) {
-            // ignore
-          }
-
-          const currentId = getMediaItemId(currentItem);
-          const itemId = getMediaItemId(item);
-          return currentId && itemId && String(currentId) === String(itemId);
-        });
-      }
+        try {
+          return targetUri && getMediaUri(currentItem) === targetUri;
+        } catch {
+          return false;
+        }
+      });
 
       setViewerIndex(index >= 0 ? index : 0);
       setViewerVisible(true);
     },
-    [imageItems, imageItemIndexMap]
+    [galleryViewerItems]
   );
-
-  const openVideoViewer = useCallback((item) => {
-    const videos = filteredMediaItems.filter(i => getNormalizedCategory(i) === "videos");
-    const itemId = getMediaItemId(item);
-    console.log("VIDEO ITEM:", item);
-    const index = videos.findIndex(v => getMediaItemId(v) === itemId);
-    navigation.navigate("FullScreenVideo", {
-      mediaItems: videos,
-      initialIndex: index >= 0 ? index : 0,
-    });
-  }, [filteredMediaItems, navigation]);
 
   const handleMediaPress = useCallback(
     (item, selectedIndex) => {
       const category = getNormalizedCategory(item);
-      if (category === "images") {
-        openViewer(item, selectedIndex);
-      } else if (category === "videos") {
-        openVideoViewer(item);
+      if (category === "images" || category === "videos") {
+        openViewer(item);
       } else {
         navigation.setParams({ mediaTab: "Files" });
       }
     },
-    [navigation, openViewer, openVideoViewer]
+    [navigation, openViewer]
   );
 
   const renderGalleryItem = useCallback(
@@ -647,8 +617,21 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
   const hasActiveFilters = Boolean(startDate || endDate || !isGridView || isDateReversed);
 
+  const loadChildMediaRef = useRef(loadChildMedia);
+  const loadedChildMediaRef = useRef(null);
+
+  useEffect(() => {
+    loadChildMediaRef.current = loadChildMedia;
+  }, [loadChildMedia]);
+
   useFocusEffect(
     useCallback(() => {
+      const activeChildId = isChildAccount ? selectedChildId : null;
+      if (loadedChildMediaRef.current === activeChildId) {
+        return;
+      }
+
+      loadedChildMediaRef.current = activeChildId;
       let isActive = true;
 
       const hydrateMedia = () =>
@@ -661,7 +644,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
           setMediaLoadError("");
 
           try {
-            await loadChildMedia(isChildAccount ? selectedChildId : null);
+            await loadChildMediaRef.current(activeChildId);
           } catch (error) {
             if (isActive) {
               setMediaLoadError(error.message || "Unable to load media right now.");
@@ -677,9 +660,10 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
       return () => {
         isActive = false;
+        loadedChildMediaRef.current = null;
         task?.cancel?.();
       };
-    }, [isChildAccount, loadChildMedia, selectedChildId])
+    }, [isChildAccount, selectedChildId])
   );
 
   const handleDateChange = (_, selectedDate) => {
@@ -817,7 +801,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
                       uri={getMediaUri(item)}
                       source={getAuthenticatedMediaSource(item)}
                       style={styles.highlightCard}
-                      onPress={() => openViewer(item, imageItemIndexMap.identityMap.get(getMediaItemIdentity(item)))}
+                      onPress={() => openViewer(item)}
                       title={getFriendlyTitle(item, "Garden Play")}
                       meta={formatShortDate(getItemDate(item)).replace(",", "")}
                     />
@@ -864,8 +848,9 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       />
 
       <ImageViewer
-        images={imageItems}
+        mediaItems={galleryViewerItems}
         initialIndex={viewerIndex}
+        sourceType="gallery"
         visible={viewerVisible}
         onClose={() => setViewerVisible(false)}
         onDelete={canManageMedia ? moveMediaToRecycleBin : null}
@@ -1005,7 +990,7 @@ const styles = StyleSheet.create({
     backgroundColor: ui.bg,
   },
   scrollContent: {
-    paddingBottom: 28,
+    paddingBottom: 132,
   },
   avatar: {
     width: moderateScale(34),
@@ -1228,7 +1213,7 @@ const styles = StyleSheet.create({
   },
   filterScrim: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.42)",
+    backgroundColor: "transparent",
   },
   filterPanel: {
     borderTopLeftRadius: borderRadius.xl,
@@ -1236,6 +1221,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
     paddingBottom: spacing.lg,
+    shadowColor: "#111827",
+    shadowOpacity: 0.14,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: -8 },
+    elevation: 18,
   },
   filterHeader: {
     flexDirection: "row",

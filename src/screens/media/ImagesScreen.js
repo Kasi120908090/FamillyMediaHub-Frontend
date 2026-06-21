@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Alert,
   InteractionManager,
   Modal,
   Platform,
@@ -31,6 +32,10 @@ import { resolveMediaUri } from "../../services/api";
 import { getMediaSource } from "../../utils/media";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
+import { galleryService } from "../../services/gallery";
+
+const getItemFileName = (item) =>
+  String(item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || "");
 
 const formatGroupTitle = (dateString) => {
   const date = new Date(dateString);
@@ -118,14 +123,6 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
   const renderCounter = useRef(0);
   renderCounter.current += 1;
 
-  useEffect(() => {
-    console.log("[Perf] ImagesScreen mount", {
-      renderCount: renderCounter.current,
-      mediaItemsCount: mediaItems.length,
-      selectedChildId,
-    });
-    return () => console.log("[Perf] ImagesScreen unmount");
-  }, []);
   const { theme } = useTheme();
   const [searchQuery, setSearchQuery] = useState("");
   const [filterVisible, setFilterVisible] = useState(false);
@@ -196,7 +193,7 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
   }, []);
 
   const images = useMemo(() => {
-    const result = (sceneReady ? mediaItems : [])
+    const scoped = (sceneReady ? mediaItems : [])
       .filter(
         (item) => {
           if (!item) return false;
@@ -207,26 +204,15 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
           const itemChildId = getMediaChildId(item);
           return itemChildId !== null && String(itemChildId) === String(selectedChildId);
         }
-      )
-        .filter(
-          (item) => item?.category === "images" || item?.content_type?.startsWith("image/")
-        )
-        .filter((item) => {
-          const itemDate = getItemDate(item);
-          const isAfterStart = startDate ? itemDate >= getStartOfDay(startDate) : true;
-          const isBeforeEnd = endDate ? itemDate <= getEndOfDay(endDate) : true;
-          return isAfterStart && isBeforeEnd;
-        })
-        .filter((item) => {
-          const name = item?.original_file_name || item?.stored_file_name || "";
-          return name.toLowerCase().includes(searchQuery.toLowerCase());
-        })
-        .sort((firstItem, secondItem) =>
-          isDateReversed
-            ? getItemDate(firstItem) - getItemDate(secondItem)
-            : getItemDate(secondItem) - getItemDate(firstItem)
-        );
-    return result;
+      );
+
+    return galleryService.buildGallery(scoped, {
+      type: "images",
+      searchQuery,
+      startDate: startDate ? getStartOfDay(startDate) : null,
+      endDate: endDate ? getEndOfDay(endDate) : null,
+      reversed: isDateReversed,
+    });
   }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed]);
 
   const groupedImages = useMemo(() => {
@@ -464,8 +450,9 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
       />
 
       <ImageViewer
-        images={images}
+        mediaItems={images}
         initialIndex={viewerIndex}
+        sourceType="images"
         visible={viewerVisible}
         onClose={() => setViewerVisible(false)}
         onDelete={canManageMedia ? moveMediaToRecycleBin : null}
@@ -566,7 +553,7 @@ const styles = StyleSheet.create({
     borderRadius: moderateScale(19),
   },
   content: {
-    paddingBottom: spacing.xl,
+    paddingBottom: 132,
   },
   librarySummary: {
     paddingHorizontal: layout.screenPadding,
@@ -875,7 +862,7 @@ const styles = StyleSheet.create({
   },
   filterScrim: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.42)",
+    backgroundColor: "transparent",
   },
   filterPanel: {
     borderTopLeftRadius: borderRadius.xl,
@@ -883,6 +870,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: spacing.lg,
     paddingTop: spacing.md,
     paddingBottom: spacing.lg,
+    shadowColor: "#111827",
+    shadowOpacity: 0.14,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: -8 },
+    elevation: 18,
   },
   filterHeader: {
     flexDirection: "row",

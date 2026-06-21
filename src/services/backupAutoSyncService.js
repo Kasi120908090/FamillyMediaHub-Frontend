@@ -1,20 +1,23 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as FileSystem from "expo-file-system";
 import * as MediaLibrary from "expo-media-library";
 import { backupService } from "./backupService";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import { ensureMediaLibraryPermissions } from "../utils/permissionHelper";
+import { resolveNullableFileSize } from "../utils/backupFileInfo";
+import { mediaFilterService } from "./media/MediaFilterService";
+import { mediaTypeResolver } from "./media/MediaTypeResolver";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
-const DEFAULT_SCAN_LIMIT = 250;
+const DEFAULT_SCAN_LIMIT = 10000;
+const SCAN_PAGE_SIZE = 50;
 const HEALTH_TIMEOUT_MS = 3000;
 const STOPPED_REASON = "auto sync is disabled";
 
 export const DEFAULT_AUTO_SYNC_SETTINGS = {
-  enabled: true,
+  enabled: false,
   intervalMinutes: 30,
   scanLimit: DEFAULT_SCAN_LIMIT,
-  mediaTypes: ["photo", "video"],
+  mediaTypes: [],
 };
 
 let isRunning = false;
@@ -65,22 +68,41 @@ const getMimeType = (asset) => {
 };
 
 const getFileSize = async (uri, fallbackSize = 0) => {
-  const existingSize = Number(fallbackSize || 0);
-  if (existingSize > 0) {
-    return existingSize;
-  }
-
-  if (!uri) {
-    return Number(fallbackSize || 0);
-  }
-
-  try {
-    const info = await FileSystem.getInfoAsync(uri, { size: true });
-    return Number(info?.size || fallbackSize || 0);
-  } catch (error) {
-    return Number(fallbackSize || 0);
-  }
+  return resolveNullableFileSize({ uri, size: fallbackSize }, { uri });
 };
+
+const getFileExtension = (value) => {
+  const fileName = String(value || "").split("?")[0].toLowerCase();
+  const match = fileName.match(/\.([^.\/]+)$/);
+  return match ? match[1] : "";
+};
+
+const getAssetFileName = (asset, info) =>
+  String(info?.filename || asset?.filename || info?.uri || asset?.uri || "");
+
+const getAssetMimeType = (asset, info) =>
+  String(info?.mimeType || asset?.mimeType || asset?.mediaSubtypes?.[0] || "").toLowerCase();
+
+const normalizeAssetMediaType = (value) => String(value || "").toLowerCase();
+
+const getExpectedAssetKind = (asset, info) => {
+  const resolved = mediaTypeResolver.resolve({
+    ...asset,
+    ...info,
+    name: getAssetFileName(asset, info),
+    mimeType: getAssetMimeType(asset, info),
+  });
+
+  if (resolved === "image") return "photo";
+  if (resolved === "video") return "video";
+  return null;
+};
+
+const isSupportedBackupAsset = ({ asset, info, expectedType }) => {
+  const kind = getExpectedAssetKind(asset, info);
+  return Boolean(kind && (!expectedType || kind === expectedType));
+};
+
 
 const mergeSettings = (settings) => ({
   ...DEFAULT_AUTO_SYNC_SETTINGS,
@@ -117,7 +139,7 @@ const getMediaPermission = async () => {
 
     throw new Error(`Media library permission denied: ${result.message}`);
   } catch (error) {
-    console.warn("[BackupService] Permission check failed:", error.message);
+    console.warn("[BackupScan] Permission check failed", { reason: error.message });
     return false;
   }
 };
@@ -218,81 +240,74 @@ const scanMediaAssets = async (settings, options = {}) => {
     .filter(Boolean);
   const deviceCounts = await getDeviceMediaCounts();
 
-  console.log("[BackupScan] Selected media types:", selectedMediaTypes);
-  console.log("[BackupScan] MediaLibrary.MediaType:", MediaLibrary.MediaType);
+  const scanTypes = ["photo", "video"].filter((type) => selectedMediaTypes.includes(type) && getMediaLibraryTypeValue(type));
 
-  const mediaTypeFilters = [];
-  if (selectedMediaTypes.includes("photo") && getMediaLibraryTypeValue("photo")) {
-    mediaTypeFilters.push(getMediaLibraryTypeValue("photo"));
-  }
-  if (selectedMediaTypes.includes("video") && getMediaLibraryTypeValue("video")) {
-    mediaTypeFilters.push(getMediaLibraryTypeValue("video"));
-  }
-  if (selectedMediaTypes.includes("audio") && getMediaLibraryTypeValue("audio")) {
-    mediaTypeFilters.push(getMediaLibraryTypeValue("audio"));
+  if (scanTypes.length < 1) {
+    if (selectedMediaTypes.includes("file")) {
+      console.warn("[BackupScan] Files require explicit document selection on mobile scoped storage; queued files will still upload.");
+    }
+
+    return {
+      assets: [],
+      discoveredCount: 0,
+      skipped: [],
+      deviceCounts,
+    };
   }
 
-  const mediaType = mediaTypeFilters.length > 0 ? mediaTypeFilters : undefined;
-
-  console.log("[BackupScan] Media type filters:", mediaTypeFilters);
+  console.log("[BackupScan] Scan started", { types: scanTypes.join(","), pageSize: SCAN_PAGE_SIZE });
 
   const limit = Math.max(1, Number(settings.scanLimit || DEFAULT_SCAN_LIMIT));
   const discovered = [];
-  let after = null;
-  let reachedLastScan = false;
 
-  while (discovered.length < limit && !reachedLastScan) {
-    if (!(await isAutoSyncEnabled(settings))) {
-      return {
-        assets: [],
-        skippedReason: STOPPED_REASON,
-      };
-    }
+  for (const scanType of scanTypes) {
+    let after = null;
+    let reachedLastScan = false;
 
-    try {
-      const queryOptions = {
-        first: Math.min(500, limit - discovered.length),
-        after,
-      };
-
-      if (mediaType) {
-        queryOptions.mediaType = mediaType;
+    while (discovered.length < limit && !reachedLastScan) {
+      if (!(await isAutoSyncEnabled(settings))) {
+        return {
+          assets: [],
+          skippedReason: STOPPED_REASON,
+        };
       }
 
-      if (MediaLibrary.SortBy?.modificationTime) {
-        queryOptions.sortBy = [MediaLibrary.SortBy.modificationTime];
-      }
+      try {
+        const queryOptions = {
+          first: Math.min(SCAN_PAGE_SIZE, limit - discovered.length),
+          after,
+          mediaType: [getMediaLibraryTypeValue(scanType)],
+        };
 
-      console.log("[BackupScan] Query options:", queryOptions);
+        if (MediaLibrary.SortBy?.modificationTime) {
+          queryOptions.sortBy = [MediaLibrary.SortBy.modificationTime];
+        }
 
-      const response = await MediaLibrary.getAssetsAsync(queryOptions);
+        const response = await MediaLibrary.getAssetsAsync(queryOptions);
+        const pageAssets = Array.isArray(response?.assets) ? response.assets : [];
+        
+        for (const asset of pageAssets) {
+          if (lastScanAtTimestamp > 0 && asset.modificationTime < lastScanAtTimestamp) {
+            reachedLastScan = true;
+            console.log("[BackupScan] Reached previous scan boundary", { type: scanType });
+            break;
+          }
+          discovered.push({ ...asset, expectedBackupType: scanType });
+        }
 
-      const pageAssets = Array.isArray(response?.assets) ? response.assets : [];
-      
-      for (const asset of pageAssets) {
-        if (lastScanAtTimestamp > 0 && asset.modificationTime < lastScanAtTimestamp) {
-          reachedLastScan = true;
-          console.log("[BackupScan] Reached assets older than last scan time. Stopping discovery.");
+        if (!response?.hasNextPage || !response?.endCursor) {
           break;
         }
-        discovered.push(asset);
-      }
 
-      console.log("[BackupScan] Total discovered so far:", discovered.length);
-
-      if (!response?.hasNextPage || !response?.endCursor) {
-        console.log("[BackupScan] No more pages");
+        after = response.endCursor;
+      } catch (error) {
+        console.warn("[BackupScan] Scan page failed", { type: scanType, reason: error?.message });
         break;
       }
-
-      after = response.endCursor;
-    } catch (error) {
-      console.warn("[BackupScan] Error during scan:", error?.message);
-      break;
     }
   }
 
-  console.log("[BackupScan] Total assets discovered:", discovered.length);
+  console.log("[BackupScan] Discovery completed", { discovered: discovered.length });
 
   const assets = [];
   const skipped = [];
@@ -312,45 +327,43 @@ const scanMediaAssets = async (settings, options = {}) => {
           info = await MediaLibrary.getAssetInfoAsync(asset);
         }
       } catch (infoError) {
-        console.warn("[BackupScan] Could not get detailed info, using basic asset info:", infoError?.message);
+        console.warn("[BackupScan] Detailed asset info unavailable", { reason: infoError?.message });
       }
 
       const uri = info?.localUri || info?.uri || asset.uri;
-      const fileSize = await getFileSize(uri, info?.fileSize || asset.fileSize || 0);
-
-      if (fileSize < 1) {
-        console.warn("[BackupScan] Skipping asset - size is 0 or unreadable:", asset.filename);
-        skipped.push(asset.filename || asset.id);
-        continue;
-      }
+      const fileName = getAssetFileName(asset, info);
 
       if (!uri) {
-        console.warn("[BackupScan] Skipping asset - no URI", { uri });
+        skipped.push(fileName || asset.id);
         continue;
       }
 
-      console.log("[BackupScan] Added asset:", {
-        name: asset.filename,
-        size: fileSize,
-        mediaType: asset.mediaType,
-        uri: uri.substring(0, 50),
-      });
+      if (!isSupportedBackupAsset({ asset, info, expectedType: asset.expectedBackupType })) {
+        continue;
+      }
+
+      const fileSize = await getFileSize(uri, info?.fileSize ?? asset.fileSize ?? info?.size ?? null);
+
+      if (fileSize === null) {
+        console.warn("[BackupScan] Asset size unavailable; queuing with unknown size", { type: asset.expectedBackupType });
+      }
 
       assets.push({
         id: createAutoBackupId(asset, fileSize),
         uri,
-        name: asset.filename || info?.filename || `media-${asset.id}`,
+        name: fileName || `media-${asset.id}`,
         size: fileSize,
-        mimeType: info?.mimeType || getMimeType(asset),
+        fileSize,
+        mimeType: getAssetMimeType(asset, info) || getMimeType(asset),
         duration: asset.duration,
-        mediaType: asset.mediaType,
+        mediaType: asset.expectedBackupType || asset.mediaType,
       });
     } catch (error) {
-      console.warn("[BackupScan] Error processing asset:", error?.message);
+      console.warn("[BackupScan] Asset processing failed", { reason: error?.message });
     }
   }
 
-  console.log("[BackupScan] Final assets after filtering:", assets.length);
+  console.log("[BackupScan] Scan batch ready", { accepted: assets.length, discovered: discovered.length });
   return { assets, discoveredCount: discovered.length, skipped, deviceCounts };
 };
 
@@ -616,6 +629,7 @@ export const backupAutoSyncService = {
       });
 
       const completed = await backupService.resumeQueue(token, {
+        mediaTypes: resolvedSettings.mediaTypes,
         shouldContinue: async () => backupAutoSyncService.isEnabled(),
         onProgress: async (progress) => {
           if (!(await backupAutoSyncService.isEnabled())) {
@@ -883,7 +897,7 @@ export const backupAutoSyncService = {
       diagnostics.error = error?.message;
     }
 
-    console.log("[BackupDiagnostics]", JSON.stringify(diagnostics, null, 2));
+    console.log("[BackupScan] Diagnostics", diagnostics);
     return diagnostics;
   },
 };

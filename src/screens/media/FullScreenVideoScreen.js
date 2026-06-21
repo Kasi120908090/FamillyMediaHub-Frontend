@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   StyleSheet,
@@ -6,119 +6,262 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Dimensions,
+  FlatList,
   Share,
   Alert,
   StatusBar,
 } from 'react-native';
-import { FlashList } from "@shopify/flash-list";
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from "@expo/vector-icons";
 import VideoPlayer from '../../components/media/VideoPlayer';
-import VideoThumbnail from '../../components/media/VideoThumbnail';
-import { getMediaSource, getMediaUri, getVideoThumbnailSource } from '../../utils/media';
+import { Ionicons } from '@expo/vector-icons';
+import ZoomableMedia from '../../components/media/ZoomableMedia';
+import { ContinueWatchingModal } from '../../components/modals';
+import { getVideoStreamSource, getVideoThumbnailSource } from '../../utils/media';
+import {
+  clearVideoProgress,
+  getVideoProgressVideoKey,
+  loadVideoProgress,
+  saveVideoProgress,
+  shouldOfferResume,
+} from '../../utils/videoProgress';
 import { useProfile } from '../../context/ProfileContext';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
-const __DEV_LOGS__ = typeof __DEV__ !== "undefined" ? __DEV__ : false;
+const PROGRESS_SAVE_INTERVAL_MS = 5000;
 
 const getVideoKey = (item, index) =>
-  item?.id?.toString() || item?.file_path || item?.uri || item?.localUri || `video-${index}`;
+  String(
+    item?.id ??
+    item?.digital_file_id ??
+    item?.file_path ??
+    item?.stored_file_name ??
+    item?.original_file_name ??
+    index
+  );
 
-const setIfChanged = (setter, nextValue) => {
-  setter((current) => (Object.is(current, nextValue) ? current : nextValue));
-};
+function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomChange }) {
+  const [savedProgress, setSavedProgress] = useState(null);
+  const [resumeChoice, setResumeChoice] = useState(null);
+  const [progressLoading, setProgressLoading] = useState(true);
+  const lastSavedAtRef = useRef(0);
+  const isActive = index === currentIndex;
+  const videoSource = React.useMemo(
+    () => (item ? getVideoStreamSource(item, authToken) : null),
+    [authToken, item]
+  );
+  const currentMediaId = getVideoProgressVideoKey(item);
 
-const formatVideoDate = (value) => {
-  const date = value ? new Date(value) : new Date();
+  const handleZoomChange = useCallback(
+    (scale) => {
+      if (isActive) {
+        onZoomChange(scale);
+      }
+    },
+    [isActive, onZoomChange]
+  );
 
-  if (Number.isNaN(date.getTime())) {
-    return '';
-  }
+  useEffect(() => {
+    let cancelled = false;
+    lastSavedAtRef.current = 0;
+    setSavedProgress(null);
+    setResumeChoice(null);
+    setProgressLoading(true);
 
-  return `${date.getDate()}/${date.getMonth() + 1}/${date.getFullYear()}`;
-};
+    if (!item) {
+      setProgressLoading(false);
+      return undefined;
+    }
+
+    loadVideoProgress(currentUser, item, { token: authToken }).then((progress) => {
+      if (cancelled) return;
+      console.log("[FullScreenVideoScreen] Video resume progress loaded", {
+        videoKey: getVideoKey(item, index),
+        hasProgress: Boolean(progress),
+        positionSeconds: progress?.positionSeconds,
+        durationSeconds: progress?.durationSeconds,
+      });
+      setSavedProgress(progress);
+      setResumeChoice(progress ? null : 'beginning');
+      setProgressLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, currentUser, item]);
+
+  const handleProgress = useCallback(
+    ({ currentTime, duration }) => {
+      if (!isActive || !item || !resumeChoice) return;
+
+      const now = Date.now();
+      if (now - lastSavedAtRef.current < PROGRESS_SAVE_INTERVAL_MS) return;
+
+      lastSavedAtRef.current = now;
+      saveVideoProgress(
+        currentUser,
+        item,
+        {
+          positionSeconds: currentTime,
+          durationSeconds: duration,
+        },
+        { token: authToken }
+      );
+    },
+    [authToken, currentUser, isActive, item, resumeChoice]
+  );
+
+  const handlePlaybackEnd = useCallback((progress = {}) => {
+    if (item) {
+      const currentTime = Number(progress.currentTime || 0);
+      const duration = Number(progress.duration || 0);
+      if (!duration || duration - currentTime > 2) return;
+      clearVideoProgress(currentUser, item, { token: authToken });
+    }
+  }, [authToken, currentUser, item]);
+
+  const handleContinueWatching = useCallback(() => {
+    setResumeChoice('continue');
+  }, []);
+
+  const handlePlayFromBeginning = useCallback(() => {
+    if (item) {
+      clearVideoProgress(currentUser, item, { token: authToken });
+    }
+    setSavedProgress(null);
+    setResumeChoice('beginning');
+  }, [authToken, currentUser, item]);
+
+  const showResumePrompt =
+    Boolean(currentMediaId) &&
+    Boolean(isActive && savedProgress && !resumeChoice && !progressLoading) &&
+    shouldOfferResume(savedProgress, currentMediaId);
+  const shouldPlay = Boolean(isActive && videoSource && resumeChoice && !progressLoading);
+  const initialPositionSeconds =
+    resumeChoice === 'continue' && shouldOfferResume(savedProgress, currentMediaId)
+      ? savedProgress?.lastPosition ?? savedProgress?.positionSeconds ?? 0
+      : 0;
+
+  return (
+    <View style={styles.page}>
+      <ZoomableMedia
+        style={styles.videoWrapper}
+        resetKey={`${getVideoKey(item, index)}-${currentIndex}`}
+        controls={false}
+        panActivation="zoomed"
+        onZoomChange={handleZoomChange}
+      >
+        {!videoSource ? (
+          <View style={[styles.emptyState, { backgroundColor: '#fff' }]}>
+            <Text style={{ fontWeight: '700', color: '#111827' }}>Unable to resolve video URL</Text>
+            <Text style={{ marginTop: 8, color: '#6B7280', textAlign: 'center' }}>
+              The app could not determine a playable URL for this video. Verify your backend is available or try again later.
+            </Text>
+          </View>
+        ) : (
+          <VideoPlayer
+            key={`${videoSource.uri}-${resumeChoice || 'waiting'}`}
+            source={videoSource}
+            style={styles.video}
+            contentFit="contain"
+            shouldPlay={shouldPlay}
+            initialPositionSeconds={initialPositionSeconds}
+            surfaceType="textureView"
+            nativeControls={true}
+            loop={false}
+            onPlaybackProgress={handleProgress}
+            onPlaybackEnd={handlePlaybackEnd}
+          />
+        )}
+
+        {progressLoading && isActive && videoSource ? (
+          <View style={styles.resumeOverlay}>
+            <ActivityIndicator size="large" color="#FFFFFF" />
+            <Text style={styles.loadingText}>Preparing video...</Text>
+          </View>
+        ) : null}
+
+        <ContinueWatchingModal
+          visible={showResumePrompt}
+          thumbnailSource={getVideoThumbnailSource(item, authToken)}
+          title={item?.original_file_name || item?.stored_file_name || item?.title || "Video"}
+          positionSeconds={savedProgress?.positionSeconds}
+          durationSeconds={savedProgress?.durationSeconds}
+          onContinue={handleContinueWatching}
+          onStartOver={handlePlayFromBeginning}
+          onClose={handlePlayFromBeginning}
+        />
+      </ZoomableMedia>
+    </View>
+  );
+}
 
 export default function FullScreenVideoScreen({ route, navigation }) {
   const { mediaItems = [], initialIndex = 0 } = route.params || {};
-  const { authToken, canManageMedia, moveMediaToRecycleBin } = useProfile();
-  const boundedInitialIndex = Math.min(Math.max(initialIndex, 0), Math.max(mediaItems.length - 1, 0));
-  
-  const [currentIndex, setCurrentIndex] = useState(boundedInitialIndex);
-  const [playingId, setPlayingId] = useState(null);
-  const listRef = useRef(null);
-  const currentIndexRef = useRef(boundedInitialIndex);
-  const playingIdRef = useRef(null);
+  const { canManageMedia, moveMediaToRecycleBin, authToken, currentUser } = useProfile();
+  const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 80 }).current;
+  const safeInitialIndex = Math.min(Math.max(initialIndex, 0), Math.max(mediaItems.length - 1, 0));
+  const [currentIndex, setCurrentIndex] = useState(safeInitialIndex);
+  const [isZoomed, setIsZoomed] = useState(false);
 
   const currentItem = mediaItems[currentIndex] || null;
-  const currentSource = useMemo(
-    () => currentItem ? getMediaSource(currentItem, authToken) : null,
-    [authToken, currentItem]
-  );
-  const listState = useMemo(
-    () => ({ currentIndex, playingId }),
-    [currentIndex, playingId]
-  );
-  currentIndexRef.current = currentIndex;
-  playingIdRef.current = playingId;
+  const currentVideoSource = currentItem ? getVideoStreamSource(currentItem, authToken) : null;
 
-  if (__DEV_LOGS__) {
-    console.log("currentIndex:", currentIndex);
-    console.log("playingId:", playingId);
-  }
+  useEffect(() => {
+    setIsZoomed(false);
+  }, [currentIndex]);
 
-  const onMomentumScrollEnd = useCallback((e) => {
-    if (mediaItems.length <= 0) {
-      return;
+  const handleVideoZoomChange = useCallback((scale) => {
+    setIsZoomed(scale > 1);
+  }, []);
+
+  const handleMomentumScrollEnd = useCallback((event) => {
+    const nextIndex = Math.round(event.nativeEvent.contentOffset.x / SCREEN_WIDTH);
+    if (nextIndex >= 0 && nextIndex < mediaItems.length) {
+      console.log("[SWIPE_END]", { index: nextIndex });
+      console.log("[IMAGE_INDEX]", nextIndex);
+      setCurrentIndex(nextIndex);
     }
-
-    const rawIndex = Math.round(e.nativeEvent.contentOffset.x / SCREEN_WIDTH);
-    const nextIndex = Math.min(Math.max(rawIndex, 0), mediaItems.length - 1);
-
-    setIfChanged(setCurrentIndex, nextIndex);
-    setIfChanged(setPlayingId, null);
   }, [mediaItems.length]);
 
-  const onPlayVideo = useCallback((videoKey) => {
-    setIfChanged(setPlayingId, videoKey);
-  }, []);
-
-  const renderVideoItem = useCallback(({ item, index }) => {
-    const videoKey = getVideoKey(item, index);
-
-    return (
-      <VideoPagerItem
-        item={item}
-        videoKey={videoKey}
-        authToken={authToken}
-        isCurrent={index === currentIndexRef.current}
-        isPlaying={playingIdRef.current === videoKey}
-        onPlayVideo={onPlayVideo}
-      />
-    );
-  }, [authToken, onPlayVideo]);
-
-  useEffect(() => {
-    StatusBar.setBarStyle('dark-content');
-  }, []);
-
-  useEffect(() => {
-    if (mediaItems.length <= 0) {
-      return;
+  const handleViewableItemsChanged = useRef(({ viewableItems }) => {
+    const visibleItem = viewableItems.find((viewableItem) => viewableItem.isViewable);
+    if (visibleItem?.index !== null && visibleItem?.index !== undefined) {
+      setCurrentIndex(visibleItem.index);
     }
+  }).current;
 
-    const nextIndex = Math.min(Math.max(currentIndex, 0), mediaItems.length - 1);
-    setIfChanged(setCurrentIndex, nextIndex);
-  }, [currentIndex, mediaItems.length]);
+  const renderVideoPage = useCallback(
+    ({ item, index }) => (
+      <VideoPage
+        item={item}
+        index={index}
+        currentIndex={currentIndex}
+        authToken={authToken}
+        currentUser={currentUser}
+        onZoomChange={handleVideoZoomChange}
+      />
+    ),
+    [authToken, currentIndex, currentUser, handleVideoZoomChange]
+  );
+
+  const getItemLayout = useCallback(
+    (_, index) => ({
+      length: SCREEN_WIDTH,
+      offset: SCREEN_WIDTH * index,
+      index,
+    }),
+    []
+  );
 
   const handleShare = async () => {
     try {
-      const shareUri = currentSource?.uri || getMediaUri(currentItem);
       await Share.share({
-        url: shareUri,
-        message: `Check out this video: ${currentItem.original_file_name}`,
+        url: currentVideoSource?.uri,
+        message: `Check out this video: ${currentItem?.original_file_name || 'video'}`,
       });
     } catch (e) {
-      Alert.alert('Error', 'Could not share video');
+      Alert.alert("Error", "Could not share video");
     }
   };
 
@@ -135,54 +278,59 @@ export default function FullScreenVideoScreen({ route, navigation }) {
   if (!currentItem) {
     return (
       <View style={[styles.container, { justifyContent: 'center' }]}>
-        <ActivityIndicator size="large" color="#5A23E5" />
+        <ActivityIndicator size="large" color="#FFFFFF" />
       </View>
     );
   }
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle="dark-content" backgroundColor="#FFFFFF" />
+      <StatusBar barStyle="light-content" />
       <SafeAreaView style={styles.topBar}>
         <View style={styles.headerContent}>
           <TouchableOpacity onPress={() => navigation.goBack()} style={styles.iconBtn}>
-            <Ionicons name="arrow-back" size={24} color="#111827" />
+            <Ionicons name="arrow-back" size={24} color="#FFFFFF" />
           </TouchableOpacity>
           <View style={styles.titleContainer}>
             <Text style={styles.indexText}>{currentIndex + 1} of {mediaItems.length}</Text>
-            <Text style={styles.dateText}>{formatVideoDate(currentItem.created_at)}</Text>
+            <Text style={styles.dateText}>{new Date(currentItem.created_at || Date.now()).toLocaleDateString()}</Text>
           </View>
           <View style={styles.rightIconsContainer}>
             <TouchableOpacity style={styles.iconBtn}>
-              <Ionicons name="heart-outline" size={22} color="#111827" />
+              <Ionicons name="heart-outline" size={22} color="#FFFFFF" />
             </TouchableOpacity>
             <TouchableOpacity style={styles.iconBtn}>
-              <Ionicons name="ellipsis-vertical" size={22} color="#111827" />
+              <Ionicons name="ellipsis-vertical" size={22} color="#FFFFFF" />
             </TouchableOpacity>
           </View>
         </View>
       </SafeAreaView>
 
-      <FlashList
-        ref={listRef}
-        data={mediaItems}
-        horizontal
-        pagingEnabled
-        snapToInterval={SCREEN_WIDTH}
-        decelerationRate="fast"
-        disableIntervalMomentum={false}
-        initialScrollIndex={initialIndex}
-        estimatedItemSize={SCREEN_WIDTH}
-        onMomentumScrollEnd={onMomentumScrollEnd}
-        showsHorizontalScrollIndicator={false}
-        keyExtractor={getVideoKey}
-        renderItem={renderVideoItem}
-        extraData={listState}
-      />
+      <View style={styles.mediaContainer}>
+        <FlatList
+          data={mediaItems}
+          renderItem={renderVideoPage}
+          keyExtractor={getVideoKey}
+          horizontal
+          pagingEnabled
+          scrollEnabled={!isZoomed}
+          initialScrollIndex={safeInitialIndex}
+          getItemLayout={getItemLayout}
+          showsHorizontalScrollIndicator={false}
+          onMomentumScrollEnd={handleMomentumScrollEnd}
+          onScrollBeginDrag={() => console.log("[SWIPE_START]", { index: currentIndex })}
+          onViewableItemsChanged={handleViewableItemsChanged}
+          viewabilityConfig={viewabilityConfig}
+          windowSize={3}
+          initialNumToRender={1}
+          maxToRenderPerBatch={2}
+          removeClippedSubviews={false}
+        />
+      </View>
 
       <View style={styles.actionBar}>
-        <ActionItem icon="create-outline" label="Edit" onPress={() => {}} />
-        <ActionItem icon="share-outline" label="Share" onPress={handleShare} />
+        <ActionItem icon="create-outline" label="Edit" onPress={() => {}} color="#FFFFFF" />
+        <ActionItem icon="share-outline" label="Share" onPress={handleShare} color="#FFFFFF" />
         {canManageMedia && (
           <ActionItem icon="trash-outline" label="Delete" onPress={handleDelete} color="#EF4444" />
         )}
@@ -190,57 +338,6 @@ export default function FullScreenVideoScreen({ route, navigation }) {
     </View>
   );
 }
-
-const VideoPagerItem = memo(function VideoPagerItem({
-  item,
-  videoKey,
-  authToken,
-  isCurrent,
-  isPlaying,
-  onPlayVideo,
-}) {
-  const source = useMemo(() => getMediaSource(item, authToken), [authToken, item]);
-  const posterSource = useMemo(() => getVideoThumbnailSource(item, authToken), [authToken, item]);
-  const handlePlay = useCallback(() => {
-    onPlayVideo(videoKey);
-  }, [onPlayVideo, videoKey]);
-
-  return (
-    <View style={styles.videoWrapper}>
-      <Text style={styles.playerTitle}>VIDEO PLAYER</Text>
-
-      <View style={styles.previewFrame}>
-        {isPlaying ? (
-          <VideoPlayer
-            source={source}
-            style={styles.video}
-            nativeControls
-            contentFit="contain"
-            shouldPlay={isCurrent}
-            posterSource={posterSource}
-            loop={false}
-          />
-        ) : (
-          <VideoThumbnail item={item} style={styles.thumbnailPreview} />
-        )}
-      </View>
-
-      {!isPlaying && (
-        <TouchableOpacity style={styles.playButton} onPress={handlePlay} activeOpacity={0.8}>
-          <Ionicons name="play" size={22} color="#111827" />
-          <Text style={styles.playButtonText}>Play</Text>
-        </TouchableOpacity>
-      )}
-    </View>
-  );
-}, (prevProps, nextProps) => (
-  prevProps.item === nextProps.item &&
-  prevProps.videoKey === nextProps.videoKey &&
-  prevProps.authToken === nextProps.authToken &&
-  prevProps.isCurrent === nextProps.isCurrent &&
-  prevProps.isPlaying === nextProps.isPlaying &&
-  prevProps.onPlayVideo === nextProps.onPlayVideo
-));
 
 const ActionItem = ({ icon, label, onPress, color = "#4B5563" }) => (
   <TouchableOpacity style={styles.actionItem} onPress={onPress}>
@@ -252,108 +349,89 @@ const ActionItem = ({ icon, label, onPress, color = "#4B5563" }) => (
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#000000',
   },
   topBar: {
-    backgroundColor: '#FFFFFF',
+    backgroundColor: '#000000',
     zIndex: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#E5E7EB',
   },
   headerContent: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    height: 64,
+    height: 56,
   },
   titleContainer: {
     alignItems: 'center',
-    flex: 1,
   },
   indexText: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '700',
-    color: '#111827',
+    color: '#FFFFFF',
   },
   dateText: {
-    marginTop: 5,
-    fontSize: 14,
-    fontWeight: '500',
-    color: '#6B7280',
+    fontSize: 11,
+    color: '#9CA3AF',
   },
   rightIconsContainer: {
     flexDirection: 'row',
     alignItems: 'center',
   },
-  videoWrapper: {
-    width: SCREEN_WIDTH,
+  mediaContainer: {
     flex: 1,
-    backgroundColor: '#FFFFFF',
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: 24,
-    paddingBottom: 12,
+    backgroundColor: '#000000',
   },
-  playerTitle: {
-    marginBottom: 18,
-    fontSize: 16,
-    fontWeight: '800',
-    letterSpacing: 0,
-    color: '#111827',
+  page: {
+    flex: 1,
+    width: SCREEN_WIDTH,
   },
-  previewFrame: {
-    width: '100%',
-    maxWidth: 360,
-    aspectRatio: 16 / 10,
-    borderRadius: 8,
-    overflow: 'hidden',
-    backgroundColor: '#111827',
-    borderWidth: 1,
-    borderColor: '#E5E7EB',
-  },
-  thumbnailPreview: {
+  videoWrapper: {
     width: '100%',
     height: '100%',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   video: {
+    width: SCREEN_WIDTH,
     height: '100%',
-    width: '100%',
   },
-  playButton: {
-    marginTop: 14,
-    minHeight: 44,
-    paddingHorizontal: 18,
-    borderRadius: 22,
-    flexDirection: 'row',
+  resumeOverlay: {
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
-    backgroundColor: '#F3F4F6',
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    padding: 24,
   },
-  playButtonText: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#111827',
+  loadingText: {
+    marginTop: 8,
+    color: '#FFFFFF',
+    fontSize: 14,
+    textAlign: 'center',
   },
   actionBar: {
     flexDirection: 'row',
     justifyContent: 'space-around',
     paddingVertical: 12,
     borderTopWidth: 1,
-    borderTopColor: '#E5E7EB',
-    backgroundColor: '#FFFFFF',
+    borderTopColor: '#1F2937',
+    backgroundColor: '#000000',
   },
   actionItem: {
     alignItems: 'center',
     gap: 4,
-    minWidth: 74,
   },
   actionLabel: {
-    fontSize: 12,
+    fontSize: 10,
     fontWeight: '600',
   },
   iconBtn: {
     padding: 8,
-  }
+  },
+  emptyState: {
+    marginHorizontal: 24,
+    padding: 20,
+    borderRadius: 18,
+    alignItems: 'center',
+  },
 });

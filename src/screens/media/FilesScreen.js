@@ -31,7 +31,6 @@ import {
   getFriendlyTitle,
   getReadableSize,
   softShadow,
-  spacing,
   ui,
 } from "../../components/media/MediaDesign";
 import { moderateScale } from "../../theme/responsive";
@@ -42,6 +41,8 @@ import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
 import { getMediaSource } from "../../utils/media";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
+import { galleryService } from "../../services/gallery";
+import { mediaTypeResolver } from "../../services/media";
 
 const getFileItemKey = (item, index) => {
   const stablePart =
@@ -71,12 +72,20 @@ const isMediaCategory = (category) =>
 
 const isImageExtension = (value) => {
   const extension = getFileExtension(value);
-  return ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "bmp", "tiff", "svg"].includes(extension);
+  return ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif"].includes(extension);
 };
 
 const isVideoExtension = (value) => {
   const extension = getFileExtension(value);
-  return ["mp4", "mov", "avi", "mkv", "webm", "3gp", "flv", "mts", "m4v"].includes(extension);
+  return ["mp4", "mov", "avi", "mkv", "webm", "3gp", "m4v"].includes(extension);
+};
+
+const isSvgFile = (item) => {
+  const contentType = getContentType(item);
+  const fileName = String(
+    item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || ""
+  );
+  return contentType === "image/svg+xml" || getFileExtension(fileName) === "svg";
 };
 
 const getFileUri = (item) => {
@@ -114,6 +123,7 @@ const getFileOpenCategory = (item) => {
   const contentType = getContentType(item);
   const extension = getFileExtension(fileName || getFileUri(item));
 
+  if (isSvgFile(item)) return "external";
   if (contentType.startsWith("image/") || isImageExtension(fileName)) return "image";
   if (contentType.startsWith("video/") || isVideoExtension(fileName)) return "video";
   if (extension === "pdf" || contentType.includes("pdf")) return "pdf";
@@ -135,19 +145,7 @@ const isFileUpload = (item) => {
     item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || ""
   );
 
-  if (isMediaCategory(item?.category)) {
-    return false;
-  }
-
-  if (contentType.startsWith("image/") || contentType.startsWith("video/")) {
-    return false;
-  }
-
-  if (isImageExtension(fileName) || isVideoExtension(fileName)) {
-    return false;
-  }
-
-  return true;
+  return mediaTypeResolver.resolve({ ...item, name: fileName, mimeType: contentType }) === "file";
 };
 
 const getItemDate = (item) => {
@@ -182,6 +180,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     canManageMedia,
     isChildAccount,
     authToken,
+    currentUser,
     moveMediaToRecycleBin,
     loadChildMedia,
   } = useProfile();
@@ -279,8 +278,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
 
   const files = useMemo(() => {
     const items = Array.isArray(mediaItems) ? mediaItems : [];
-    return (sceneReady ? items : [])
-      .filter((item) => isFileUpload(item))
+    const scoped = (sceneReady ? items : [])
       .filter(
         (item) => {
           if (!isChildAccount || !selectedChildId) {
@@ -290,23 +288,15 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
           const itemChildId = getMediaChildId(item);
           return itemChildId !== null && String(itemChildId) === String(selectedChildId);
         }
-      )
-        .filter((item) => {
-          const itemDate = getItemDate(item);
-          const isAfterStart = startDate ? itemDate >= getStartOfDay(startDate) : true;
-          const isBeforeEnd = endDate ? itemDate <= getEndOfDay(endDate) : true;
-          return isAfterStart && isBeforeEnd;
-        })
-        .filter((item) =>
-          (item.original_file_name || item.stored_file_name || "")
-            .toLowerCase()
-            .includes(searchQuery.toLowerCase())
-        )
-        .sort((firstItem, secondItem) =>
-          isDateReversed
-            ? getItemDate(firstItem) - getItemDate(secondItem)
-            : getItemDate(secondItem) - getItemDate(firstItem)
-        );
+      );
+
+    return galleryService.buildGallery(scoped, {
+      type: "files",
+      searchQuery,
+      startDate: startDate ? getStartOfDay(startDate) : null,
+      endDate: endDate ? getEndOfDay(endDate) : null,
+      reversed: isDateReversed,
+    });
   }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed]);
 
   const hasActiveFilters = Boolean(startDate || endDate || isDateReversed);
@@ -422,7 +412,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     if (openCategory === "video") {
       setSelectedVideoFile(item);
       setSelectedVideoThumbnailUri(null);
-      const thumbnailUri = await getOrCreateVideoThumbnailUri(item, getFileUri(item));
+      const thumbnailUri = await getOrCreateVideoThumbnailUri(item, getFileUri(item), { token: authToken });
       setSelectedVideoThumbnailUri(thumbnailUri);
       return;
     }
@@ -439,7 +429,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     ({ item }) => {
       const fileName = item.original_file_name || item.stored_file_name || "Document";
       const contentType = getContentType(item);
-      const isImage = contentType.startsWith("image/") || isImageExtension(fileName);
+      const isImage = !isSvgFile(item) && (contentType.startsWith("image/") || isImageExtension(fileName));
       const isVideo = contentType.startsWith("video/") || isVideoExtension(fileName);
       const itemId = String(item.id);
       const isSelected = selectedIds.has(itemId);
@@ -648,6 +638,9 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         visible={Boolean(selectedVideoFile)}
         sourceUri={selectedVideoFile ? getFileUri(selectedVideoFile) : null}
         thumbnailUri={selectedVideoThumbnailUri}
+        mediaItem={selectedVideoFile}
+        authToken={authToken}
+        progressOwner={currentUser}
         canDelete={canManageMedia}
         onClose={() => {
           setSelectedVideoFile(null);
@@ -701,8 +694,9 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     borderWidth: 1,
   },
-  scrollContent: {
-    paddingBottom: 100,
+  listContent: {
+    paddingBottom: 132,
+    paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
   },
   headerContainer: {
     paddingTop: 8,
@@ -809,7 +803,7 @@ const styles = StyleSheet.create({
   },
   filterScrim: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.42)",
+    backgroundColor: "transparent",
   },
   filterPanel: {
     borderTopLeftRadius: 22,
@@ -817,6 +811,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingTop: 18,
     paddingBottom: 22,
+    shadowColor: "#111827",
+    shadowOpacity: 0.14,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: -8 },
+    elevation: 18,
   },
   filterHeader: {
     flexDirection: "row",

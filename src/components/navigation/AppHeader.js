@@ -2,6 +2,7 @@ import React, { memo } from "react";
 import { Image, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useNavigation } from "@react-navigation/native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
 import { useTheme } from "../../context/ThemeContext";
 import { softShadow } from "../media/MediaDesign";
@@ -16,11 +17,20 @@ const AppHeader = ({
 }) => {
   const { theme } = useTheme();
   const navigation = useNavigation();
+  const insets = useSafeAreaInsets();
 
   return (
-    <View style={[styles.header, { backgroundColor: theme.header }]}>
-      <TouchableOpacity style={styles.headerButton} onPress={onOpenMenu}>
-        <Ionicons name="menu" size={19} color={theme.primary} />
+    <View
+      style={[
+        styles.header,
+        {
+          backgroundColor: theme.header,
+          paddingTop: insets.top,
+        },
+      ]}
+    >
+      <TouchableOpacity style={styles.headerButton} onPress={onOpenMenu} activeOpacity={0.82}>
+        <Ionicons name="menu" size={24} color={theme.primary} />
       </TouchableOpacity>
 
       <View style={styles.titleWrap}>
@@ -41,7 +51,7 @@ const AppHeader = ({
             onPress={() => navigation.navigate("Notifications")}
             activeOpacity={0.82}
           >
-            <Ionicons name="notifications-outline" size={18} color={theme.primary} />
+            <Ionicons name="notifications-outline" size={23} color={theme.primary} />
             <View style={styles.notificationDot} />
           </TouchableOpacity>
           <View style={styles.rightSlot}>{rightContent}</View>
@@ -52,7 +62,7 @@ const AppHeader = ({
           onPress={onRightPress}
           disabled={!onRightPress}
         >
-          <Ionicons name={rightIcon} size={20} color={theme.primary} />
+          <Ionicons name={rightIcon} size={23} color={theme.primary} />
         </TouchableOpacity>
       ) : (
         <View style={styles.headerButton} />
@@ -65,20 +75,19 @@ export default memo(AppHeader);
 
 const styles = StyleSheet.create({
   header: {
+    minHeight: 64,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
-    paddingBottom: 10,
-    paddingTop: 42,
+    paddingBottom: 8,
     gap: 8,
   },
 
   headerButton: {
-    width: 30,
-    height: 30,
+    width: 44,
+    height: 44,
     alignItems: "center",
     justifyContent: "center",
-    paddingLeft: 4,
   },
 
   titleWrap: {
@@ -88,9 +97,9 @@ const styles = StyleSheet.create({
   },
 
   brandMark: {
-    width: 32,
-    height: 32,
-    borderRadius: 9,
+    width: 38,
+    height: 38,
+    borderRadius: 12,
     backgroundColor: "#4C1DFF",
     alignItems: "center",
     justifyContent: "center",
@@ -98,8 +107,8 @@ const styles = StyleSheet.create({
   },
 
   brandLogo: {
-    width: 22,
-    height: 22,
+    width: 28,
+    height: 28,
   },
 
   titleCopy: {
@@ -107,14 +116,14 @@ const styles = StyleSheet.create({
   },
 
   headerTitle: {
-    fontSize: 13,
-    fontWeight: "800",
+    fontSize: 15,
+    fontWeight: "900",
     color: "#111827",
     textAlign: "left",
   },
 
   rightSlot: {
-    minWidth: 30,
+    minWidth: 44,
     alignItems: "flex-end",
     justifyContent: "center",
   },
@@ -128,8 +137,8 @@ const styles = StyleSheet.create({
   },
   notificationDot: {
     position: "absolute",
-    right: 6,
-    top: 5,
+    right: 9,
+    top: 9,
     width: 6,
     height: 6,
     borderRadius: 3,

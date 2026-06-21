@@ -50,9 +50,9 @@ yarn-error.*
 # local env files
 .env*.local
 
+# backend
+FamilyMediaHub-Backend2/
+
 # typescript
 *.tsbuildinfo
 
-# generated native folders
-/ios
-/android

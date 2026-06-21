@@ -2,6 +2,7 @@ import {
   getActiveBackendBaseUrl,
   getCurrentBackendBaseUrl,
 } from "./backendDiscoveryService";
+import { logError, logEvent } from "../utils/logger";
 
 const defaultJsonHeaders = {
   Accept: "application/json",
@@ -14,9 +15,10 @@ const FIRST_LOGIN_ERROR_MESSAGE =
 const isFirstLoginErrorMessage = (message) =>
   String(message || "").toLowerCase().includes("first login setup incomplete");
 
-function createApiError(message, status) {
+function createApiError(message, status, data) {
   const error = new Error(message);
   error.status = status;
+  error.data = data;
 
   if (status === 401) {
     error.code = "UNAUTHORIZED";
@@ -62,7 +64,7 @@ async function parseResponse(response) {
       "Something went wrong while talking to the server.";
 
     console.warn("[API] Throwing error:", errorMessage);
-    throw createApiError(errorMessage, response.status);
+    throw createApiError(errorMessage, response.status, payload);
   }
 
   return payload;
@@ -73,7 +75,7 @@ export async function apiRequest(endpoint, options = {}) {
   const apiBaseUrl = await getActiveBackendBaseUrl();
 
   if (!apiBaseUrl) {
-    throw new Error("Backend not found on this Wi-Fi");
+    throw new Error("Device not found on this Network");
   }
 
   const requestHeaders = {
@@ -101,16 +103,32 @@ export async function apiRequest(endpoint, options = {}) {
   }
 
   try {
+    logEvent("[API_REQUEST]", {
+      method: requestOptions.method,
+      endpoint,
+      hasToken: Boolean(token),
+    });
     const response = await fetch(`${apiBaseUrl}${endpoint}`, requestOptions);
-    return parseResponse(response);
+    const payload = await parseResponse(response);
+    logEvent("[API_RESPONSE]", {
+      method: requestOptions.method,
+      endpoint,
+      status: response.status,
+    });
+    return payload;
   } catch (error) {
+    logError("[API_ERROR]", error, {
+      method: requestOptions.method,
+      endpoint,
+    });
+
     if (error?.name === "AbortError") {
       throw error;
     }
 
     if (error?.message === "Network request failed" || error instanceof TypeError) {
       throw new Error(
-        `Unable to reach the server at ${apiBaseUrl}. Check that the backend is running and your phone is on the same Wi-Fi/network.`
+        `Unable to reach the server at ${apiBaseUrl}. Check that the device is running and your phone is on the same Wi-Fi/network.`
       );
     }
 

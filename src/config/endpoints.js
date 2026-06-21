@@ -1,4 +1,4 @@
-export const ENDPOINTS = {
+﻿export const ENDPOINTS = {
   auth: {
     register: "/auth/register",
     login: "/auth/login",
@@ -36,6 +36,10 @@ export const ENDPOINTS = {
       `/users/media/uploads/${encodeURIComponent(uploadId)}`,
     videoStream: (mediaId) =>
       `/users/media/video/${encodeURIComponent(mediaId)}/stream`,
+    videoThumbnail: (mediaId) =>
+      `/users/media/video/${encodeURIComponent(mediaId)}/thumbnail`,
+    videoProgress: (videoKey) =>
+      `/users/media/video-progress/${encodeURIComponent(videoKey)}`,
     listForParent: (category) =>
       `/users/media/parent${category ? `?category=${encodeURIComponent(category)}` : ""}`,
     listForChild: (childId, category) =>
