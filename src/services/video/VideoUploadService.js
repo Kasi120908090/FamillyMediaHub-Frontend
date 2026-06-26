@@ -1,10 +1,10 @@
 import { ENDPOINTS } from "../../config/endpoints";
 import { apiRequest } from "../api";
-import { normalizeUploadFile } from "../../utils/fileUtils";
+import { Sha256, sha256Bytes } from "../../utils/sha256";
+import { prepareMediaForUpload } from "../../utils/mediaPreparation";
 import {
   CHUNK_SIZE_NORMAL,
   createFileBlob,
-  getAdaptiveChunkSize,
   getUploadSpeed,
   shouldEmitProgress,
   sliceBlob,
@@ -62,7 +62,12 @@ const prepareUploadPayload = async (payload) => {
     throw new Error("Upload payload is missing a valid file.");
   }
 
-  const normalizedFile = await normalizeUploadFile(payload.file);
+  const normalizedFile = payload.file.preparedForUpload
+    ? payload.file
+    : await prepareMediaForUpload(payload.file, {
+        category: payload.category,
+        computeSha256: false,
+      });
 
   if (!normalizedFile || !normalizedFile.uri) {
     throw new Error("Unable to normalize file URI for upload.");
@@ -81,8 +86,8 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     throw new Error("Unable to read video size. Choose the video again and retry.");
   }
 
-  let chunkSize = options.chunkSize || VIDEO_CHUNK_SIZE;
-  let totalChunks = Math.ceil(fileSize / chunkSize);
+  const chunkSize = options.chunkSize || VIDEO_CHUNK_SIZE;
+  const totalChunks = Math.ceil(fileSize / chunkSize);
   const initBody = {
     filename: payload.file.name,
     file_size: fileSize,
@@ -109,6 +114,7 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
   options.onUploadStart?.({ uploadId, mode: "chunked", totalChunks });
 
   const fileBlob = await createFileBlob(payload.file.uri);
+  const finalChecksum = new Sha256();
   let uploadedBytes = 0;
   let completedChunks = 0;
   let chunkIndex = 0;
@@ -140,9 +146,13 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     const length = Math.min(chunkSize, fileSize - position);
     const end = position + length;
     const chunkBlob = sliceBlob(fileBlob, position, end, payload.file.type || "video/mp4");
+    const chunkBytes = new Uint8Array(await chunkBlob.arrayBuffer());
+    const checksum = sha256Bytes(chunkBytes);
+    finalChecksum.update(chunkBytes);
     const formData = new FormData();
 
     formData.append("chunk_index", String(chunkIndex));
+    formData.append("checksum", checksum);
     formData.append("start", String(position));
     formData.append("end", String(end - 1));
     formData.append("file_size", String(fileSize));
@@ -192,15 +202,15 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
 
     lastTickAt = now;
     lastSpeedBytes = uploadedBytes;
-    chunkSize = options.chunkSize || getAdaptiveChunkSize(speed);
-    totalChunks = Math.max(completedChunks + 1, Math.ceil((fileSize - uploadedBytes) / chunkSize) + completedChunks);
     chunkIndex += 1;
   }
 
   const completed = await apiRequest(ENDPOINTS.media.completeUpload(uploadId), {
     method: "POST",
     token,
-    body: {},
+    body: {
+      final_checksum: finalChecksum.digest(),
+    },
     signal: options.signal,
   });
 

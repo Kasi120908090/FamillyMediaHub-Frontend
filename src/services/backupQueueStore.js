@@ -30,6 +30,13 @@ const normalizeQueueItem = (item) => ({
   upload_id: item.upload_id || item.uploadId || null,
   local_uri: item.local_uri || item.localUri || item.uri || "",
   file_name: item.file_name || item.fileName || item.name || "backup-file",
+  original_file_name:
+    item.original_file_name ||
+    item.originalFileName ||
+    item.file_name ||
+    item.fileName ||
+    item.name ||
+    "backup-file",
   file_size: getNullableSize(item),
   content_type: item.content_type || item.contentType || item.mimeType || "application/octet-stream",
   kind: item.kind || item.mediaType || item.expectedBackupType || null,
@@ -63,6 +70,7 @@ const queueItemColumns = [
   "upload_id",
   "local_uri",
   "file_name",
+  "original_file_name",
   "file_size",
   "content_type",
   "kind",
@@ -176,6 +184,7 @@ const createSQLiteStore = () => {
           upload_id TEXT,
           local_uri TEXT NOT NULL,
           file_name TEXT NOT NULL,
+          original_file_name TEXT,
           file_size INTEGER,
           content_type TEXT NOT NULL,
           kind TEXT,
@@ -226,6 +235,7 @@ const createSQLiteStore = () => {
         };
 
         await addColumn("kind", "TEXT");
+        await addColumn("original_file_name", "TEXT");
         await addColumn("attempts", "INTEGER NOT NULL DEFAULT 0");
         await addColumn("max_attempts", "INTEGER NOT NULL DEFAULT 5");
         await addColumn("next_retry_at", "TEXT");
@@ -358,6 +368,7 @@ export const backupQueueStore = {
       id: defaults.id || asset.id,
       local_uri: asset.uri,
       file_name: asset.name || asset.fileName || `backup-${Date.now()}`,
+      original_file_name: asset.original_file_name || asset.originalFileName || asset.name || asset.fileName || `backup-${Date.now()}`,
       file_size: asset.fileSize ?? asset.size ?? asset.info?.size ?? null,
       content_type: asset.mimeType || asset.type || "application/octet-stream",
       kind: asset.kind || asset.mediaType || defaults.kind,

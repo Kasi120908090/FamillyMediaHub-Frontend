@@ -4,8 +4,11 @@ import { apiRequest } from "./api";
 import { ChunkUploader, DEFAULT_CHUNK_SIZE } from "./backup/ChunkUploader";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import { mediaFilterService } from "./media/MediaFilterService";
+import { createBackupLogger } from "../utils/backupLogger";
+import { getFileExtensionFromUri, normalizeUploadUri } from "../utils/fileUtils";
 
 const STOPPED_REASON = "auto sync is disabled";
+const logger = createBackupLogger("BackupService");
 
 const getUploadId = (response) =>
   response?.upload_id || response?.uploadId || response?.id || null;
@@ -94,7 +97,7 @@ const getBackupItems = (response) => {
 };
 
 const createBackupInitBody = (item, sha256Hash) => ({
-  filename: item.file_name,
+  filename: item.original_file_name || item.file_name,
   file_size: item.file_size ?? null,
   sha256_hash: sha256Hash || undefined,
   device_id: Number(item.device_id || 0),
@@ -104,17 +107,41 @@ const createBackupInitBody = (item, sha256Hash) => ({
   child_id: item.child_id || undefined,
 });
 
+const getExtension = (item = {}) =>
+  item.extension || getFileExtensionFromUri(item.file_name || item.local_uri || "", "");
+
+const getBackupLogContext = (item = {}, extra = {}) => ({
+  uploadId: item.upload_id || extra.uploadId || null,
+  queueId: item.id || null,
+  filename: item.file_name || item.fileName || item.name || null,
+  originalFilename: item.original_file_name || item.originalFileName || item.file_name || null,
+  uri: item.local_uri || item.localUri || item.uri || null,
+  mime: item.content_type || item.mimeType || item.type || null,
+  extension: getExtension(item),
+  sha256: item.sha256_hash || item.sha256Hash || extra.sha256 || null,
+  fileSize: Number(item.file_size || item.fileSize || item.size || 0) || null,
+  ...extra,
+});
+
 const initBackupUpload = async (item, sha256Hash, token) => {
   const body = createBackupInitBody(item, sha256Hash);
+  const backupLogContext = getBackupLogContext(item, {
+    sha256: sha256Hash,
+    httpMethod: "POST",
+    endpoint: ENDPOINTS.backup.init,
+    requestBody: body,
+  });
 
   if (!body.device_id) {
     throw new Error("Backup requires a linked device. Choose a device before starting backup.");
   }
 
+  logger.backup("BACKUP_UPLOAD_INIT_REQUEST", backupLogContext);
   return apiRequest(ENDPOINTS.backup.init, {
     method: "POST",
     token,
     body,
+    backupLogContext,
   });
 };
 
@@ -123,6 +150,8 @@ const sanitizeFileName = (value) =>
 
 const isBackupReadableCacheUri = (uri) =>
   Boolean(FileSystem.cacheDirectory && String(uri || "").startsWith(`${FileSystem.cacheDirectory}backup-readable-`));
+
+const isLocalFileUri = (uri) => String(uri || "").startsWith("file://");
 
 const getLocalFileSize = async (uri) => {
   if (!uri) {
@@ -151,24 +180,44 @@ const canReadBackupUri = async (uri) => {
 };
 
 const createReadableBackupUri = async (item) => {
-  if (!FileSystem.cacheDirectory || !item?.local_uri) {
+  if (!item?.local_uri) {
     return null;
   }
 
-  const cacheUri = `${FileSystem.cacheDirectory}backup-readable-${item.id}-${sanitizeFileName(item.file_name)}`;
+  logger.backup("BACKUP_FILE_NORMALIZE_REQUEST", getBackupLogContext(item));
 
   try {
-    await FileSystem.deleteAsync(cacheUri, { idempotent: true });
-    await FileSystem.copyAsync({ from: item.local_uri, to: cacheUri });
-    const copiedSize = await getLocalFileSize(cacheUri);
+    const normalizedUri = await normalizeUploadUri(item.local_uri, sanitizeFileName(item.file_name));
+    const copiedSize = await getLocalFileSize(normalizedUri);
 
     if (copiedSize > 0) {
-      return { uri: cacheUri, size: copiedSize };
+      logger.backup("BACKUP_FILE_NORMALIZED", getBackupLogContext(item, {
+        uri: normalizedUri,
+        fileSize: copiedSize,
+        responseBody: {
+          exists: true,
+          canRead: true,
+          size: copiedSize,
+          filename: item.file_name,
+          extension: getExtension({ ...item, local_uri: normalizedUri }),
+        },
+      }));
+      return { uri: normalizedUri, size: copiedSize };
     }
 
-    await FileSystem.deleteAsync(cacheUri, { idempotent: true });
+    logger.backupWarn("BACKUP_FILE_NORMALIZED", getBackupLogContext(item, {
+      uri: normalizedUri,
+      responseBody: {
+        exists: false,
+        canRead: false,
+        size: copiedSize,
+      },
+    }));
   } catch (error) {
-    await FileSystem.deleteAsync(cacheUri, { idempotent: true }).catch(() => {});
+    logger.backupError("BACKUP_FILE_NORMALIZE_FAILED", getBackupLogContext(item, {
+      responseBody: error?.message,
+      stackTrace: error?.stack,
+    }));
   }
 
   return null;
@@ -176,10 +225,21 @@ const createReadableBackupUri = async (item) => {
 
 const resolveBackupItemFile = async (item) => {
   let fileSize = item.file_size ?? null;
+  logger.backup("BACKUP_FILE_RESOLVE_START", getBackupLogContext(item));
   const localSize = await getLocalFileSize(item.local_uri);
   const readable = (await canReadBackupUri(item.local_uri));
 
-  if (readable) {
+  if (readable && isLocalFileUri(item.local_uri)) {
+    logger.backup("BACKUP_FILE_RESOLVED", getBackupLogContext(item, {
+      fileSize: localSize || fileSize,
+      responseBody: {
+        exists: true,
+        canRead: true,
+        size: localSize,
+        filename: item.file_name,
+        extension: getExtension(item),
+      },
+    }));
     return localSize && fileSize !== localSize ? backupQueueStore.update(item.id, { file_size: localSize }) : item;
   }
 
@@ -197,6 +257,13 @@ const resolveBackupItemFile = async (item) => {
     name: item.file_name,
     size: fileSize ?? "unknown",
   });
+  logger.backupError("BACKUP_FILE_RESOLVE_FAILED", getBackupLogContext(item, {
+    responseBody: {
+      exists: false,
+      canRead: false,
+      size: fileSize ?? null,
+    },
+  }));
   return item;
 };
 
@@ -332,6 +399,7 @@ export const backupService = {
   },
 
   syncQueueItem: async (item, token, options = {}) => {
+    logger.backup("BACKUP_QUEUE_STARTED", getBackupLogContext(item));
     await throwIfStopped(options);
     await backupService.checkHealth(token);
     await throwIfStopped(options);
@@ -351,6 +419,17 @@ export const backupService = {
 
       const sha256Hash = await computeFileHash(current, emitProgress, options);
       current = await backupQueueStore.update(current.id, { sha256_hash: sha256Hash });
+      logger.backup("BACKUP_FILE_HASH_READY", getBackupLogContext(current, {
+        sha256: sha256Hash,
+        responseBody: {
+          checksumAvailable: Boolean(sha256Hash),
+        },
+      }));
+
+      const resolvedFileSize = Number(current.file_size || 0);
+      if (!resolvedFileSize) {
+        throw new Error("Backup upload requires a readable local file size before initialization.");
+      }
 
       await throwIfStopped(options);
 
@@ -381,6 +460,29 @@ export const backupService = {
 
       if (!uploadId) {
         const initResponse = await initBackupUpload(current, sha256Hash, token);
+        logger.backup("BACKUP_UPLOAD_INIT_RESPONSE", getBackupLogContext(current, {
+          sha256: sha256Hash,
+          httpMethod: "POST",
+          endpoint: ENDPOINTS.backup.init,
+          requestBody: createBackupInitBody(current, sha256Hash),
+          responseBody: initResponse,
+          statusCode: 201,
+        }));
+
+        if (initResponse?.already_exists) {
+          const completedDuplicate = await backupQueueStore.update(current.id, {
+            status: BACKUP_QUEUE_STATUS.COMPLETE,
+            upload_id: null,
+            bytes_received: getBytesReceived(initResponse) || current.file_size,
+            error: "",
+            completed_at: new Date().toISOString(),
+          });
+          logger.backup("BACKUP_UPLOAD_ALREADY_EXISTS", getBackupLogContext(completedDuplicate || current, {
+            responseBody: initResponse,
+            statusCode: 201,
+          }));
+          return completedDuplicate;
+        }
 
         uploadId = getUploadId(initResponse);
         bytesReceived = getBytesReceived(initResponse);
@@ -394,23 +496,26 @@ export const backupService = {
           bytes_received: bytesReceived,
         });
       } else {
-        const statusResponse = await apiRequest(ENDPOINTS.backup.status(uploadId), { token });
+        const statusContext = getBackupLogContext(current, {
+          uploadId,
+          httpMethod: "GET",
+          endpoint: ENDPOINTS.backup.status(uploadId),
+        });
+        logger.backup("BACKUP_UPLOAD_STATUS_REQUEST", statusContext);
+        const statusResponse = await apiRequest(ENDPOINTS.backup.status(uploadId), {
+          token,
+          backupLogContext: statusContext,
+        });
+        logger.backup("BACKUP_UPLOAD_STATUS_RESPONSE", {
+          ...statusContext,
+          responseBody: statusResponse,
+          statusCode: 200,
+        });
         bytesReceived = getBytesReceived(statusResponse);
         current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
       }
 
       const fileSize = Number(current.file_size || 0);
-
-      if (!fileSize) {
-        bytesReceived = await uploadUnknownSizeFile({
-          uploadId,
-          item: current,
-          token,
-          signal: options.signal,
-          onProgress: emitProgress,
-        });
-        current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
-      }
 
       if (fileSize > 0 && bytesReceived < fileSize) {
         const uploader = new ChunkUploader({ chunkSize: DEFAULT_CHUNK_SIZE });
@@ -428,9 +533,26 @@ export const backupService = {
 
       await throwIfStopped(options);
 
+      const completeContext = getBackupLogContext(current, {
+        uploadId,
+        httpMethod: "POST",
+        endpoint: ENDPOINTS.backup.complete(uploadId),
+        requestBody: {
+          upload_id: uploadId,
+          final_checksum: sha256Hash || null,
+          backendComputesChecksum: true,
+        },
+      });
+      logger.backup("BACKUP_UPLOAD_COMPLETE_REQUEST", completeContext);
       const completeResponse = await apiRequest(ENDPOINTS.backup.complete(uploadId), {
         method: "POST",
         token,
+        backupLogContext: completeContext,
+      });
+      logger.backup("BACKUP_UPLOAD_COMPLETE_RESPONSE", {
+        ...completeContext,
+        responseBody: completeResponse,
+        statusCode: 200,
       });
       const completeStatus = completeResponse?.status || completeResponse?.state || "COMPLETE";
 
@@ -444,6 +566,14 @@ export const backupService = {
         error: "",
         completed_at: new Date().toISOString(),
       });
+      logger.backup("BACKUP_GALLERY_REFRESH", getBackupLogContext(completedItem, {
+        uploadId,
+        responseBody: {
+          completed: true,
+          listEndpoint: ENDPOINTS.backup.list,
+          thumbnailEndpoint: completedItem?.id ? ENDPOINTS.backup.file(completedItem.id) : null,
+        },
+      }));
       await cleanupReadableBackupFile(current);
       return completedItem;
     } catch (error) {
@@ -455,6 +585,11 @@ export const backupService = {
         throw error;
       }
 
+      logger.backupError("BACKUP_QUEUE_FAILED", getBackupLogContext(current, {
+        responseBody: error?.data || error?.message,
+        statusCode: error?.status || null,
+        stackTrace: error?.stack,
+      }));
       await backupQueueStore.update(current.id, {
         status: BACKUP_QUEUE_STATUS.FAILED,
         error: error.message,

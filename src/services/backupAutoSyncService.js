@@ -6,6 +6,7 @@ import { ensureMediaLibraryPermissions } from "../utils/permissionHelper";
 import { resolveNullableFileSize } from "../utils/backupFileInfo";
 import { mediaFilterService } from "./media/MediaFilterService";
 import { mediaTypeResolver } from "./media/MediaTypeResolver";
+import { prepareMediaForUpload } from "../utils/mediaPreparation";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
 const DEFAULT_SCAN_LIMIT = 10000;
@@ -77,11 +78,41 @@ const getFileExtension = (value) => {
   return match ? match[1] : "";
 };
 
+const MIME_BY_EXTENSION = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif",
+  webp: "image/webp",
+  heic: "image/heic",
+  heif: "image/heif",
+  mp4: "video/mp4",
+  m4v: "video/x-m4v",
+  mov: "video/quicktime",
+  qt: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  "3gp": "video/3gpp",
+  pdf: "application/pdf",
+};
+
 const getAssetFileName = (asset, info) =>
   String(info?.filename || asset?.filename || info?.uri || asset?.uri || "");
 
-const getAssetMimeType = (asset, info) =>
-  String(info?.mimeType || asset?.mimeType || asset?.mediaSubtypes?.[0] || "").toLowerCase();
+const getAssetMimeType = (asset, info) => {
+  const explicitMime = String(info?.mimeType || asset?.mimeType || "").toLowerCase();
+  if (explicitMime.includes("/")) {
+    return explicitMime;
+  }
+
+  const extension = getFileExtension(getAssetFileName(asset, info) || info?.localUri || info?.uri || asset?.uri);
+  if (MIME_BY_EXTENSION[extension]) {
+    return MIME_BY_EXTENSION[extension];
+  }
+
+  return getMimeType(asset);
+};
 
 const normalizeAssetMediaType = (value) => String(value || "").toLowerCase();
 
@@ -348,15 +379,30 @@ const scanMediaAssets = async (settings, options = {}) => {
         console.warn("[BackupScan] Asset size unavailable; queuing with unknown size", { type: asset.expectedBackupType });
       }
 
+      const preparedAsset = await prepareMediaForUpload(
+        {
+          ...asset,
+          ...info,
+          uri,
+          name: fileName || `media-${asset.id}`,
+          fileName: fileName || `media-${asset.id}`,
+          mimeType: getAssetMimeType(asset, info) || getMimeType(asset),
+          size: fileSize || undefined,
+          fileSize: fileSize || undefined,
+          duration: asset.duration,
+          mediaType: asset.expectedBackupType || asset.mediaType,
+          kind: asset.expectedBackupType,
+        },
+        {
+          category: asset.expectedBackupType,
+          maxHashBytes: 64 * 1024 * 1024,
+        }
+      );
+
       assets.push({
+        ...preparedAsset,
         id: createAutoBackupId(asset, fileSize),
-        uri,
-        name: fileName || `media-${asset.id}`,
-        size: fileSize,
-        fileSize,
-        mimeType: getAssetMimeType(asset, info) || getMimeType(asset),
-        duration: asset.duration,
-        mediaType: asset.expectedBackupType || asset.mediaType,
+        mediaType: asset.expectedBackupType || preparedAsset.kind || asset.mediaType,
       });
     } catch (error) {
       console.warn("[BackupScan] Asset processing failed", { reason: error?.message });

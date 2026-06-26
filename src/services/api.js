@@ -3,6 +3,9 @@ import {
   getCurrentBackendBaseUrl,
 } from "./backendDiscoveryService";
 import { logError, logEvent } from "../utils/logger";
+import { createBackupLogger } from "../utils/backupLogger";
+
+const backupApiLogger = createBackupLogger("BackupAPI");
 
 const defaultJsonHeaders = {
   Accept: "application/json",
@@ -71,7 +74,7 @@ async function parseResponse(response) {
 }
 
 export async function apiRequest(endpoint, options = {}) {
-  const { token, body, rawBody, headers, ...restOptions } = options;
+  const { token, body, rawBody, headers, backupLogContext, ...restOptions } = options;
   const apiBaseUrl = await getActiveBackendBaseUrl();
 
   if (!apiBaseUrl) {
@@ -102,7 +105,30 @@ export async function apiRequest(endpoint, options = {}) {
     }
   }
 
+  const requestLogBody =
+    rawBody !== undefined
+      ? {
+          rawBodyType: rawBody?.constructor?.name || typeof rawBody,
+          rawBodySize: rawBody?.size ?? rawBody?.length ?? null,
+        }
+      : body;
+  const requestLogHeaders = {
+    ...requestHeaders,
+    Authorization: requestHeaders.Authorization ? "[present]" : undefined,
+  };
+  const isBackupEndpoint = String(endpoint || "").startsWith("/backup/");
+
   try {
+    if (isBackupEndpoint) {
+      backupApiLogger.backup("BACKUP_HTTP_REQUEST", {
+        ...backupLogContext,
+        httpMethod: requestOptions.method,
+        endpoint: `${apiBaseUrl}${endpoint}`,
+        requestBody: requestLogBody,
+        requestHeaders: requestLogHeaders,
+      });
+    }
+
     logEvent("[API_REQUEST]", {
       method: requestOptions.method,
       endpoint,
@@ -110,6 +136,16 @@ export async function apiRequest(endpoint, options = {}) {
     });
     const response = await fetch(`${apiBaseUrl}${endpoint}`, requestOptions);
     const payload = await parseResponse(response);
+    if (isBackupEndpoint) {
+      backupApiLogger.backup("BACKUP_HTTP_RESPONSE", {
+        ...backupLogContext,
+        httpMethod: requestOptions.method,
+        endpoint: `${apiBaseUrl}${endpoint}`,
+        requestBody: requestLogBody,
+        responseBody: payload,
+        statusCode: response.status,
+      });
+    }
     logEvent("[API_RESPONSE]", {
       method: requestOptions.method,
       endpoint,
@@ -117,6 +153,19 @@ export async function apiRequest(endpoint, options = {}) {
     });
     return payload;
   } catch (error) {
+    if (isBackupEndpoint) {
+      backupApiLogger.backupError("BACKUP_HTTP_FAILED", {
+        ...backupLogContext,
+        httpMethod: requestOptions.method,
+        endpoint: `${apiBaseUrl}${endpoint}`,
+        requestBody: requestLogBody,
+        requestHeaders: requestLogHeaders,
+        responseBody: error?.data || error?.message || null,
+        statusCode: error?.status || null,
+        stackTrace: error?.stack,
+      });
+    }
+
     logError("[API_ERROR]", error, {
       method: requestOptions.method,
       endpoint,
@@ -138,12 +187,10 @@ export async function apiRequest(endpoint, options = {}) {
 
 export function resolveMediaUri(filePath) {
   if (!filePath) {
-    console.log("[resolveMediaUri] filePath is null/empty, returning null");
     return null;
   }
 
   const normalizedPath = String(filePath).replace(/\\/g, "/");
-  console.log("[resolveMediaUri] Input filePath:", filePath, "normalized:", normalizedPath);
 
   if (
     normalizedPath.startsWith("http://") ||
@@ -153,20 +200,14 @@ export function resolveMediaUri(filePath) {
     normalizedPath.startsWith("data:") ||
     normalizedPath.startsWith("ph://")
   ) {
-    const encoded = encodeURI(normalizedPath);
-    console.log("[resolveMediaUri] Already has scheme, returning:", encoded);
-    return encoded;
+    return encodeURI(normalizedPath);
   }
 
   const apiBaseUrl = getCurrentBackendBaseUrl();
-  console.log("[resolveMediaUri] No scheme found, apiBaseUrl:", apiBaseUrl);
 
   if (!apiBaseUrl) {
-    console.log("[resolveMediaUri] No backend URL available, returning null");
     return null;
   }
 
-  const result = encodeURI(`${apiBaseUrl}/${normalizedPath.replace(/^\/+/, "")}`);
-  console.log("[resolveMediaUri] Constructed URL:", result);
-  return result;
+  return encodeURI(`${apiBaseUrl}/${normalizedPath.replace(/^\/+/, "")}`);
 }

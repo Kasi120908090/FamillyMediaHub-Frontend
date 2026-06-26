@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Family Media Hub",
-    "slug": "FamilyMediaHub",
+    "slug": "family-media-hub",
     "version": "1.0.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
@@ -14,6 +14,7 @@
     },
     "ios": {
       "supportsTablet": true,
+      "buildNumber": "10",
       "bundleIdentifier": "com.pratap2.familymediahub",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Family Media Hub scans your photos and videos for LAN backup.",
@@ -75,8 +76,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "27ae6b20-1e84-482b-b93c-493da0a0f692"
+        "projectId": "0838b7cd-a343-42f3-acf7-0b21dfb7f4ec"
       }
-    }
+    },
+    "owner": "kasiv"
   }
 }

@@ -2,7 +2,7 @@ import { ENDPOINTS } from "../config/endpoints";
 import { apiRequest } from "./api";
 import { getCurrentBackendBaseUrl } from "./backendDiscoveryService";
 import { VideoUploadService } from "./video/VideoUploadService";
-import { normalizeUploadFile } from "../utils/fileUtils";
+import { prepareMediaForUpload } from "../utils/mediaPreparation";
 import { mediaFilterService } from "./media/MediaFilterService";
 import { mediaTypeResolver } from "./media/MediaTypeResolver";
 import { CHUNK_SIZE_NORMAL } from "./upload/chunkUploadUtils";
@@ -94,7 +94,11 @@ const prepareUploadPayload = async (payload) => {
     throw new Error("Upload payload is missing a valid file.");
   }
 
-  const normalizedFile = await normalizeUploadFile(payload.file);
+  const normalizedFile = payload.file.preparedForUpload
+    ? payload.file
+    : await prepareMediaForUpload(payload.file, {
+        category: payload.category,
+      });
 
   if (!normalizedFile || !normalizedFile.uri) {
     throw new Error("Unable to normalize file URI for upload.");

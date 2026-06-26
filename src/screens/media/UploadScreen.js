@@ -4,7 +4,6 @@ import {
   Alert,
   Image,
   Linking,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -14,7 +13,6 @@ import {
   Animated, // Import Animated
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import * as Location from "expo-location";
 import MediaViewer from "../../components/media/MediaViewer"; // Import MediaViewer
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import { ErrorModal, SuccessModal, UploadProgressModal } from "../../components/modals";
@@ -95,6 +93,97 @@ const formatBytes = (bytes = 0) => {
   return `${(value / (1024 * 1024)).toFixed(value > 10 * 1024 * 1024 ? 0 : 1)} MB`;
 };
 
+const mergeSelectedFiles = (currentFiles, newFiles) => {
+  const existingUris = new Set(currentFiles.map((file) => String(file?.uri || "").trim()));
+  return [
+    ...currentFiles,
+    ...newFiles.filter((file) => {
+      const uri = String(file?.uri || "").trim();
+      return uri && !existingUris.has(uri);
+    }),
+  ];
+};
+
+// Reusable premium UI components (UI-only, no logic changes)
+const UploadHeader = ({ stats = {} }) => {
+  const { totalUploaded = 0, pendingCount = 0, failedCount = 0 } = stats;
+  return (
+    <View style={styles.headerWrap} accessibilityRole="header">
+      <View style={styles.headerTitleRow}>
+        <Text style={styles.headerTitle}>Upload Center</Text>
+        <Text style={styles.headerSubtitle}>Manage uploads, backups and media transfers</Text>
+      </View>
+
+      <View style={styles.headerStatsRow}>
+        <View style={[styles.statCard, styles.statCardPrimary]}>
+          <Text style={styles.statLabel}>Uploaded</Text>
+          <Text style={styles.statValue}>{totalUploaded}</Text>
+        </View>
+        <View style={[styles.statCard, styles.statCardMuted]}>
+          <Text style={styles.statLabel}>Pending</Text>
+          <Text style={styles.statValue}>{pendingCount}</Text>
+        </View>
+        <View style={[styles.statCard, styles.statCardError]}>
+          <Text style={styles.statLabel}>Failed</Text>
+          <Text style={styles.statValue}>{failedCount}</Text>
+        </View>
+      </View>
+    </View>
+  );
+};
+
+const UploadStatsCard = ({ type = "images", total = 0, uploaded = 0, pending = 0, failed = 0 }) => {
+  const icons = { images: "image-outline", videos: "videocam-outline", files: "document-text" };
+  const uploadedPercent = total > 0 ? Math.round((uploaded / total) * 100) : 0;
+  return (
+    <View style={styles.smallCard} accessible accessibilityRole="summary">
+      <View style={styles.smallCardHeader}>
+        <Ionicons name={icons[type]} size={20} color={ui.purple} />
+        <Text style={styles.smallCardTitle}>{type.charAt(0).toUpperCase() + type.slice(1)}</Text>
+      </View>
+      <View style={styles.smallCardBody}>
+        <View style={styles.smallProgressTrack}>
+          <View style={[styles.smallProgressFill, { width: `${uploadedPercent}%` }]} />
+        </View>
+        <View style={styles.smallCardStats}>
+          <Text style={styles.smallStatText}>{total} total</Text>
+          <Text style={styles.smallStatText}>{uploaded} uploaded</Text>
+        </View>
+      </View>
+    </View>
+  );
+};
+
+const UploadEmptyState = ({ onPress }) => (
+  <Pressable onPress={onPress} style={styles.emptyStateWrap} accessibilityRole="button" accessibilityLabel="Choose files to upload">
+    <View style={styles.emptyIconWrap}>
+      <Ionicons name="cloud-upload-outline" size={48} color={ui.purple} />
+    </View>
+    <Text style={styles.emptyTitle}>No uploads yet</Text>
+    <Text style={styles.emptySubtitle}>Upload photos, videos and files to securely store your memories.</Text>
+    <View style={styles.emptyActionWrap}>
+      <Text style={styles.emptyActionText}>Tap to choose files</Text>
+    </View>
+  </Pressable>
+);
+
+const UploadProgressIndicator = ({ fileName, progress, speedBps, remainingSeconds, uploadedBytes, totalBytes, phase, mode }) => {
+  const percent = Math.round((progress || 0) * 100);
+  return (
+    <View style={styles.progressIndicator} accessibilityRole="progressbar" accessibilityValue={{ now: percent, min: 0, max: 100 }}>
+      <View style={styles.progressHeader}>
+        <Text style={styles.progressFileName} numberOfLines={1}>{fileName}</Text>
+        <Text style={styles.progressPercent}>{percent}%</Text>
+      </View>
+      <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${percent}%` }]} /></View>
+      <View style={styles.progressMetaRow}>
+        <Text style={styles.progressMetaText}>{speedBps ? `${(speedBps/(1024*1024)).toFixed(1)} Mbps` : ""}</Text>
+        <Text style={styles.progressMetaText}>{remainingSeconds ? `${Math.ceil(remainingSeconds)}s left` : ""}</Text>
+      </View>
+    </View>
+  );
+};
+
 // New AnimatedPreviewCard component
 const AnimatedPreviewCard = React.memo(function AnimatedPreviewCard({
   file,
@@ -165,7 +254,10 @@ const AnimatedPreviewCard = React.memo(function AnimatedPreviewCard({
 
         <TouchableOpacity // Remove button is still separate
           style={styles.removeBadge}
-          onPress={() => onRemove(index)} // Call original remove handler
+          onPress={(event) => {
+            event.stopPropagation?.();
+            onRemove(index);
+          }}
           activeOpacity={0.7}
         >
           <Ionicons name="close" size={16} color="#fff" />
@@ -221,7 +313,6 @@ export default function UploadScreen({ navigation, route }) {
   const [isUploadStarting, setIsUploadStarting] = useState(false);
   const [isPickingFile, setIsPickingFile] = useState(false);
   const [isPermissionRequesting, setIsPermissionRequesting] = useState(false);
-  const [permissionSheetVisible, setPermissionSheetVisible] = useState(false);
   const [activeUploadId, setActiveUploadId] = useState(null);
   const [activeUploadMode, setActiveUploadMode] = useState("standard");
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -238,13 +329,12 @@ export default function UploadScreen({ navigation, route }) {
   const permissionRequestRef = useRef(false);
   const pickerOpenRef = useRef(false);
   const uploadInFlightRef = useRef(false);
-  const permissionPromptResolverRef = useRef(null);
-  const permissionSheetAnim = useRef(new Animated.Value(0)).current;
   const lastProgressRef = useRef(0);
   const lastProgressAtRef = useRef(0);
   const lastProgressBytesRef = useRef(0);
   const activeUploadIdRef = useRef(null);
   const activeUploadModeRef = useRef("standard");
+  const activeUploadFileNameClearTimeoutRef = useRef(null);
   const [activeUploadFileName, setActiveUploadFileName] = useState("");
   const [activeUploadIndex, setActiveUploadIndex] = useState(0);
   const [activeUploadTotal, setActiveUploadTotal] = useState(0);
@@ -289,8 +379,8 @@ export default function UploadScreen({ navigation, route }) {
     return [];
   }, [isParentAccount, loggedInChildId, profile.name]);
 
-  const uploadInProgress = isUploadStarting || isSubmitting;
-  const canShowCancelUpload = uploadInProgress && !isViewOnly;
+  const uploadInProgress = isUploadStarting;
+  const canShowCancelUpload = isUploadStarting && !isViewOnly;
 
   useEffect(() => {
     if (!isParentAccount) {
@@ -306,27 +396,12 @@ export default function UploadScreen({ navigation, route }) {
   ]);
 
   useEffect(() => {
-    Animated.timing(permissionSheetAnim, {
-      toValue: permissionSheetVisible ? 1 : 0,
-      duration: 240,
-      useNativeDriver: true,
-    }).start();
-  }, [permissionSheetAnim, permissionSheetVisible]);
-
-  const showLocationPermissionSheet = useCallback(
-    () =>
-      new Promise((resolve) => {
-        permissionPromptResolverRef.current = resolve;
-        setPermissionSheetVisible(true);
-      }),
-    []
-  );
-
-  const resolveLocationPermissionSheet = useCallback((accepted) => {
-    const resolver = permissionPromptResolverRef.current;
-    permissionPromptResolverRef.current = null;
-    setPermissionSheetVisible(false);
-    resolver?.(accepted);
+    return () => {
+      if (activeUploadFileNameClearTimeoutRef.current) {
+        clearTimeout(activeUploadFileNameClearTimeoutRef.current);
+        activeUploadFileNameClearTimeoutRef.current = null;
+      }
+    };
   }, []);
 
   const showPermissionDeniedAlert = useCallback((permission, fallbackMessage) => {
@@ -360,23 +435,6 @@ export default function UploadScreen({ navigation, route }) {
       setIsPermissionRequesting(true);
 
       try {
-        const location = await PermissionManager.checkLocationPermission();
-        if (!location.granted) {
-          const accepted = await showLocationPermissionSheet();
-          if (!accepted) {
-            return false;
-          }
-
-          const requestedLocation = await PermissionManager.requestLocationPermission();
-          if (!requestedLocation.granted) {
-            showPermissionDeniedAlert(
-              requestedLocation,
-              "Location permission is required to discover your local media server before upload."
-            );
-            return false;
-          }
-        }
-
         const normalized = normalizeUploadCategory(activeCategory);
         const media =
           normalized === "files"
@@ -408,7 +466,7 @@ export default function UploadScreen({ navigation, route }) {
         setIsPermissionRequesting(false);
       }
     },
-    [showLocationPermissionSheet, showPermissionDeniedAlert]
+    [showPermissionDeniedAlert]
   );
 
   const handlePickFile = async (overrideCategory) => {
@@ -435,7 +493,11 @@ export default function UploadScreen({ navigation, route }) {
       const files = await pickUploadFiles(activeCategory, { skipPermission: true });
       if (files.length) {
         setCategory(activeCategory);
-        setSelectedFiles(files);
+        setSelectedFiles((previousFiles) =>
+          previousFiles.length > 0 && activeCategory === category
+            ? mergeSelectedFiles(previousFiles, files)
+            : files
+        );
       }
     } finally {
       pickerOpenRef.current = false;
@@ -489,51 +551,6 @@ export default function UploadScreen({ navigation, route }) {
     }
   }, [navigation, uploadFeedback]);
 
-  const getUploadLocationPayload = useCallback(async () => {
-    const permission = await PermissionManager.checkLocationPermission();
-    if (!permission.granted) {
-      return {};
-    }
-
-    try {
-      const servicesEnabled = await Location.hasServicesEnabledAsync();
-      if (!servicesEnabled) {
-        console.log("[Upload] Location unavailable. Device location services are turned off.");
-        return {};
-      }
-
-      const timeout = new Promise((resolve) => {
-        setTimeout(() => resolve(null), 3500);
-      });
-      const currentLocation = await Promise.race([
-        Location.getCurrentPositionAsync({
-          accuracy: Location.Accuracy.Balanced,
-        }),
-        timeout,
-      ]);
-
-      const latitude = currentLocation?.coords?.latitude;
-      const longitude = currentLocation?.coords?.longitude;
-      const locationAccuracy = currentLocation?.coords?.accuracy;
-
-      if (typeof latitude === "number" && typeof longitude === "number") {
-        return {
-          latitude,
-          longitude,
-          location_accuracy:
-            typeof locationAccuracy === "number" ? locationAccuracy : undefined,
-          location_source: "device",
-        };
-      }
-    } catch (locationError) {
-      console.log(
-        `[Upload] Location unavailable. Continuing upload without device GPS. ${locationError?.message || ""}`.trim()
-      );
-    }
-
-    return {};
-  }, []);
-
   const handleUpload = async () => {
     if (uploadInProgress || uploadInFlightRef.current) {
       return;
@@ -558,8 +575,6 @@ export default function UploadScreen({ navigation, route }) {
     if (!permissionsGranted) {
       return;
     }
-
-    const locationPayload = await getUploadLocationPayload();
 
     const abortController =
       typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -667,7 +682,6 @@ export default function UploadScreen({ navigation, route }) {
           media_type: effectiveCategory,
           category: effectiveCategory,
           file: resolvedFile,           // Hint: Field name must be 'file'
-          ...locationPayload,
         };
 
         // Requirement 6: Clean the payload.
@@ -825,7 +839,7 @@ export default function UploadScreen({ navigation, route }) {
       setIsCancellingUpload(false);
       setIsUploadStarting(false);
       // Clear filename after a short delay to prevent flickering
-      setTimeout(() => {
+      activeUploadFileNameClearTimeoutRef.current = setTimeout(() => {
         setActiveUploadFileName("");
       }, 100);
     }
@@ -843,43 +857,44 @@ export default function UploadScreen({ navigation, route }) {
     uploadCancelRequestedRef.current = true;
     uploadAbortControllerRef.current?.abort();
 
-    if (!uploadIdToCancel) {
-      return;
-    }
-
-    try {
-      await cancelMediaUpload(uploadIdToCancel, {
-        chunked: uploadModeToCancel === "chunked",
-      });
-    } catch (error) {
-      if (!uploadCancelRequestedRef.current) {
-        setUploadFeedback({
-          type: "error",
-          title: "Cancel failed",
-          message: error.message,
+    if (uploadModeToCancel === "chunked" && uploadIdToCancel) {
+      try {
+        await cancelMediaUpload(uploadIdToCancel, {
+          chunked: true,
         });
+      } catch (error) {
+        if (!uploadCancelRequestedRef.current) {
+          setUploadFeedback({
+            type: "error",
+            title: "Cancel failed",
+            message: error.message,
+          });
+        }
       }
     }
   };
 
+  const uploadStats = useMemo(() => {
+    const images = selectedFiles.filter((f) => getDetectedUploadCategory(f, category) === "images").length;
+    const videos = selectedFiles.filter((f) => getDetectedUploadCategory(f, category) === "videos").length;
+    const files = selectedFiles.filter((f) => getDetectedUploadCategory(f, category) === "files").length;
+    return {
+      totalUploaded: uploadFeedback?.summary?.total || 0,
+      pendingCount: selectedFiles.length,
+      failedCount: 0,
+      counts: { images, videos, files },
+    };
+  }, [selectedFiles, uploadFeedback, category]);
+
   return (
     <View style={styles.container}>
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        <View style={styles.uploadTopBar}>
-          <TouchableOpacity style={styles.closeButton} onPress={() => navigation.goBack()} activeOpacity={0.82}>
-            <Ionicons name="close" size={22} color={ui.purple} />
-          </TouchableOpacity>
-          <View style={styles.uploadTitleWrap}>
-            <Text style={styles.heading}>Upload</Text>
-            <Text style={styles.subtitle}>
-              Add photos, videos, and files to your family hub
-            </Text>
-          </View>
-          <View style={styles.closeButton} />
+        <UploadHeader stats={uploadStats} />
+        <View style={styles.statsCardRow}>
+          <UploadStatsCard type="images" total={uploadStats.counts.images} uploaded={uploadFeedback?.summary?.images || 0} pending={0} />
+          <UploadStatsCard type="videos" total={uploadStats.counts.videos} uploaded={uploadFeedback?.summary?.videos || 0} pending={0} />
+          <UploadStatsCard type="files" total={uploadStats.counts.files} uploaded={uploadFeedback?.summary?.files || 0} pending={0} />
         </View>
-        <Text style={styles.subtitle}>
-          Upload images, videos, or files directly to your local backend.
-        </Text>
 
         <Text style={styles.sectionLabel}>Media Type</Text>
         <View style={styles.chipRow}>
@@ -1028,28 +1043,18 @@ export default function UploadScreen({ navigation, route }) {
             ]}
             onPress={() => handlePickFile(category)}
             disabled={isPickingFile || isPermissionRequesting}
+            accessibilityRole="button"
+            accessibilityLabel="Choose files to upload"
           >
-            <View style={styles.iconBox}>
-              {isPickingFile || isPermissionRequesting ? (
-                <ActivityIndicator color="#2563EB" />
-              ) : (
-                <Ionicons name="cloud-upload-outline" size={28} color="#2563EB" />
-              )}
-            </View>
-            <Text style={styles.filePickerTitle}>
-              {isPermissionRequesting
-                ? "Checking permissions..."
-                : isPickingFile
-                ? "Opening picker..."
-                : uploadPickerTitleByCategory[category]}
-            </Text>
-            <Text style={styles.filePickerSubtitle}>
-              {uploadPickerSubtitleByCategory[category]}
-            </Text>
-            <View style={styles.divider} />
-            <View style={styles.browseButton}>
-              <Ionicons name="folder-outline" size={16} color={ui.purple} />
-              <Text style={styles.browseText}>{browseTextByCategory[category]}</Text>
+            <View style={styles.emptyStateInline}>
+              <View style={styles.emptyIconWrapInline}>
+                <Ionicons name="cloud-upload-outline" size={40} color={ui.purple} />
+              </View>
+              <Text style={styles.emptyTitleInline}>No uploads yet</Text>
+              <Text style={styles.emptySubtitleInline}>Upload photos, videos and files to securely store your memories.</Text>
+              <View style={styles.emptyActionInline}>
+                <Text style={styles.emptyActionTextInline}>{isPickingFile || isPermissionRequesting ? "Opening picker..." : "Tap to choose files"}</Text>
+              </View>
             </View>
           </Pressable>
         )}
@@ -1079,62 +1084,6 @@ export default function UploadScreen({ navigation, route }) {
         </TouchableOpacity>
 
       </ScrollView>
-
-      <Modal
-        visible={permissionSheetVisible}
-        transparent
-        animationType="none"
-        onRequestClose={() => resolveLocationPermissionSheet(false)}
-      >
-        <View style={styles.permissionOverlay}>
-          <Pressable
-            style={styles.permissionScrim}
-            onPress={() => resolveLocationPermissionSheet(false)}
-          />
-          <Animated.View
-            style={[
-              styles.permissionSheet,
-              {
-                opacity: permissionSheetAnim,
-                transform: [
-                  {
-                    translateY: permissionSheetAnim.interpolate({
-                      inputRange: [0, 1],
-                      outputRange: [80, 0],
-                    }),
-                  },
-                ],
-              },
-            ]}
-          >
-            <View style={styles.permissionHandle} />
-            <View style={styles.permissionIconWrap}>
-              <Ionicons name="location" size={28} color="#FFFFFF" />
-            </View>
-            <Text style={styles.permissionTitle}>Location Access Needed</Text>
-            <Text style={styles.permissionBody}>
-              Family Media Hub uses location permission only to discover devices on your local network and securely upload media.
-            </Text>
-            <Text style={styles.permissionPromise}>We never track your location.</Text>
-            <View style={styles.permissionActions}>
-              <TouchableOpacity
-                style={styles.permissionSecondaryButton}
-                onPress={() => resolveLocationPermissionSheet(false)}
-                activeOpacity={0.86}
-              >
-                <Text style={styles.permissionSecondaryText}>Not Now</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={styles.permissionPrimaryButton}
-                onPress={() => resolveLocationPermissionSheet(true)}
-                activeOpacity={0.9}
-              >
-                <Text style={styles.permissionPrimaryText}>Continue</Text>
-              </TouchableOpacity>
-            </View>
-          </Animated.View>
-        </View>
-      </Modal>
 
       <MediaViewer
         mediaItems={selectedFiles}
@@ -1494,99 +1443,193 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     fontSize: 16,
   },
-  permissionOverlay: {
-    flex: 1,
-    justifyContent: "flex-end",
-    backgroundColor: "rgba(17, 24, 39, 0.26)",
+  /* Premium header and stats */
+  headerWrap: {
+    paddingHorizontal: 8,
+    paddingTop: 18,
+    paddingBottom: 12,
+    backgroundColor: ui.bg,
   },
-  permissionScrim: {
-    ...StyleSheet.absoluteFillObject,
-  },
-  permissionSheet: {
-    marginHorizontal: 14,
-    marginBottom: 14,
-    borderRadius: 28,
-    paddingHorizontal: 22,
-    paddingTop: 12,
-    paddingBottom: 22,
-    backgroundColor: "rgba(255,255,255,0.96)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.76)",
-    shadowColor: "#111827",
-    shadowOpacity: 0.2,
-    shadowRadius: 30,
-    shadowOffset: { width: 0, height: -12 },
-    elevation: 18,
-  },
-  permissionHandle: {
-    alignSelf: "center",
-    width: 42,
-    height: 5,
-    borderRadius: 999,
-    backgroundColor: "#E5E7EB",
-    marginBottom: 18,
-  },
-  permissionIconWrap: {
-    width: 58,
-    height: 58,
-    borderRadius: 19,
+  headerTitleRow: {
     alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: ui.purple,
-    shadowColor: ui.purple,
-    shadowOpacity: 0.28,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 10 },
-    elevation: 8,
+    marginBottom: 14,
   },
-  permissionTitle: {
-    marginTop: 16,
+  headerTitle: {
+    fontSize: 22,
+    fontWeight: "900",
     color: ui.ink,
-    fontSize: 20,
-    fontWeight: "900",
   },
-  permissionBody: {
-    marginTop: 9,
-    color: "#4B5563",
-    fontSize: 14,
-    lineHeight: 21,
-    fontWeight: "600",
+  headerSubtitle: {
+    fontSize: 12,
+    color: ui.muted,
+    marginTop: 4,
   },
-  permissionPromise: {
-    marginTop: 10,
-    color: ui.purple,
-    fontSize: 13,
-    fontWeight: "900",
-  },
-  permissionActions: {
+  headerStatsRow: {
     flexDirection: "row",
     gap: 10,
-    marginTop: 20,
+    marginTop: 12,
   },
-  permissionSecondaryButton: {
+  statCard: {
     flex: 1,
-    minHeight: 50,
-    borderRadius: 16,
+    padding: 12,
+    borderRadius: 12,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "#F3F4F6",
+    backgroundColor: "#fff",
+    borderWidth: 1,
+    borderColor: "rgba(0,0,0,0.04)",
   },
-  permissionSecondaryText: {
-    color: "#4B5563",
-    fontSize: 14,
+  statCardPrimary: {
+    backgroundColor: "#F0F9FF",
+  },
+  statCardMuted: {
+    backgroundColor: "#FFFBEB",
+  },
+  statCardError: {
+    backgroundColor: "#FEF2F2",
+  },
+  statLabel: {
+    fontSize: 11,
+    color: ui.muted,
+    fontWeight: "700",
+  },
+  statValue: {
+    fontSize: 18,
     fontWeight: "900",
+    color: ui.ink,
+    marginTop: 6,
   },
-  permissionPrimaryButton: {
+  statsCardRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 12,
+    marginBottom: 6,
+  },
+  smallCard: {
     flex: 1,
-    minHeight: 50,
-    borderRadius: 16,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: "#fff",
+    borderWidth: 1,
+    borderColor: "rgba(0,0,0,0.04)",
+  },
+  smallCardHeader: {
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    gap: 8,
+    marginBottom: 8,
+  },
+  smallCardTitle: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: ui.ink,
+  },
+  smallCardBody: {
+    gap: 8,
+  },
+  smallProgressTrack: {
+    height: 6,
+    borderRadius: 4,
+    backgroundColor: "rgba(0,0,0,0.06)",
+    overflow: "hidden",
+  },
+  smallProgressFill: {
+    height: "100%",
     backgroundColor: ui.purple,
   },
-  permissionPrimaryText: {
-    color: "#FFFFFF",
-    fontSize: 14,
-    fontWeight: "900",
+  smallCardStats: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginTop: 8,
+  },
+  smallStatText: {
+    fontSize: 11,
+    color: ui.muted,
+    fontWeight: "600",
+  },
+  /* Empty state inline */
+  emptyStateInline: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 36,
+  },
+  emptyIconWrapInline: {
+    width: 72,
+    height: 72,
+    borderRadius: 18,
+    backgroundColor: "#F3E8FF",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 12,
+  },
+  emptyTitleInline: {
+    fontSize: 20,
+    fontWeight: "800",
+    color: ui.ink,
+    marginBottom: 6,
+  },
+  emptySubtitleInline: {
+    fontSize: 13,
+    color: ui.muted,
+    textAlign: "center",
+    marginHorizontal: 14,
+    marginBottom: 12,
+  },
+  emptyActionInline: {
+    marginTop: 6,
+    backgroundColor: ui.purple,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 10,
+  },
+  emptyActionTextInline: {
+    color: "#fff",
+    fontWeight: "800",
+  },
+  /* Progress indicator */
+  progressIndicator: {
+    marginTop: 12,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: "#fff",
+    borderWidth: 1,
+    borderColor: "rgba(0,0,0,0.04)",
+  },
+  progressHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 8,
+  },
+  progressFileName: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: ui.ink,
+    flex: 1,
+    marginRight: 8,
+  },
+  progressPercent: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: ui.purple,
+  },
+  progressTrack: {
+    height: 8,
+    borderRadius: 6,
+    backgroundColor: "#EFEFF1",
+    overflow: "hidden",
+  },
+  progressFill: {
+    height: "100%",
+    backgroundColor: ui.purple,
+  },
+  progressMetaRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    marginTop: 8,
+  },
+  progressMetaText: {
+    fontSize: 11,
+    color: ui.muted,
   },
 });
