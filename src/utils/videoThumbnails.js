@@ -1,12 +1,44 @@
 ﻿import * as VideoThumbnails from "expo-video-thumbnails";
 import * as FileSystem from "expo-file-system/legacy";
-import { getMediaUri, getVideoThumbnailUri, isBackupMedia } from "./media";
+import { getMediaUri, getVideoThumbnailUri, getVideoStreamUri, isBackupMedia } from "./media";
 
 const THUMBNAIL_DIR = `${FileSystem.cacheDirectory}video-thumbnails/`;
 
 // Production Cache Tiers
-const memoryCache = new Map();
-const pendingThumbnails = new Map();
+// NOTE: Bound memory to avoid long-session OOM.
+const memoryCache = new Map(); // videoUri -> localThumbnailUri (bounded)
+const pendingThumbnails = new Map(); // videoUri -> Promise
+const MEMORY_CACHE_MAX_ENTRIES = 40;
+const CONCURRENCY_LIMIT = 3;
+let activeThumbnailGenerations = 0;
+const thumbnailWaitQueue = [];
+
+const enqueueThumbnailSlot = async () => {
+  if (activeThumbnailGenerations < CONCURRENCY_LIMIT) {
+    activeThumbnailGenerations += 1;
+    return;
+  }
+
+  await new Promise((resolve) => thumbnailWaitQueue.push(resolve));
+  activeThumbnailGenerations += 1;
+};
+
+const releaseThumbnailSlot = () => {
+  activeThumbnailGenerations = Math.max(0, activeThumbnailGenerations - 1);
+  const next = thumbnailWaitQueue.shift();
+  if (next) next();
+};
+
+const touchMemoryCache = (key, value) => {
+  if (!key || !value) return;
+  if (memoryCache.has(key)) memoryCache.delete(key);
+  memoryCache.set(key, value);
+  while (memoryCache.size > MEMORY_CACHE_MAX_ENTRIES) {
+    // Evict oldest insertion
+    const oldestKey = memoryCache.keys().next().value;
+    memoryCache.delete(oldestKey);
+  }
+};
 // Note: In a full production build, SQLite would be used to store mapping of 
 // videoUri -> localCachePath to survive cache wipes and look up instantly.
 
@@ -75,45 +107,61 @@ const createCachedVideoThumbnailUri = async (videoUri, options = {}) => {
     return null;
   }
 
-  const cachedInfo = await FileSystem.getInfoAsync(cachePath);
+  // Hard budget: prevent hanging generation from piling up.
+  const timeoutMs = 20_000;
+  let timeoutHandle;
 
-  if (cachedInfo.exists) {
-    return cachePath;
-  }
-
-  await ensureDirectory(THUMBNAIL_DIR);
-
-  const localVideoUri = await getLocalVideoUriForThumbnail(videoUri, options);
-
-  if (!localVideoUri) {
-    return null;
-  }
-
-  try {
-    const thumbnail = await VideoThumbnails.getThumbnailAsync(localVideoUri, {
-      time: 1000,
-      quality: 0.75,
+  const withTimeout = (p) =>
+    new Promise((resolve, reject) => {
+      timeoutHandle = setTimeout(() => reject(new Error("Thumbnail generation timeout")), timeoutMs);
+      p.then(resolve).catch(reject).finally(() => clearTimeout(timeoutHandle));
     });
+
+  await enqueueThumbnailSlot();
+  try {
+    const cachedInfo = await FileSystem.getInfoAsync(cachePath);
+
+    if (cachedInfo.exists) {
+      return cachePath;
+    }
+
+    await ensureDirectory(THUMBNAIL_DIR);
+
+    const localVideoUri = await getLocalVideoUriForThumbnail(videoUri, options);
+
+    if (!localVideoUri) {
+      return null;
+    }
+
+    const thumbnail = await withTimeout(
+      VideoThumbnails.getThumbnailAsync(localVideoUri, {
+        time: 0,
+        quality: 0.75,
+      })
+    );
 
     if (!thumbnail?.uri) {
       return null;
     }
 
-    await FileSystem.copyAsync({
-      from: thumbnail.uri,
-      to: cachePath,
-    });
+    await withTimeout(
+      FileSystem.copyAsync({
+        from: thumbnail.uri,
+        to: cachePath,
+      })
+    );
 
     return cachePath;
   } finally {
-    if (isRemoteUri(videoUri) && localVideoUri !== videoUri) {
-      await FileSystem.deleteAsync(localVideoUri, { idempotent: true }).catch(() => {});
-    }
+    releaseThumbnailSlot();
+
+    // Note: cleanup for downloaded temporary video sources is handled in
+    // getLocalVideoUriForThumbnail() to keep this function single-responsibility.
   }
 };
 
 export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri, options = {}) => {
-  const videoUri = explicitVideoUri || getMediaUri(item);
+  const videoUri = explicitVideoUri || getMediaUri(item) || getVideoStreamUri(item);
   const headers = options.token ? { Authorization: `Bearer ${options.token}` } : options.headers;
   const allowRemoteDownload = Boolean(
     options.allowRemoteDownload ||
@@ -121,14 +169,15 @@ export const getOrCreateVideoThumbnailUri = async (item, explicitVideoUri, optio
       headers?.Authorization
   );
 
-  if (videoUri && !isRemoteUri(videoUri)) {
-    const generatedUri = await createCachedVideoThumbnailUri(videoUri);
+  const remoteThumbnailUri = getVideoThumbnailUri(item);
+
+  if (videoUri) {
+    const generatedUri = await createCachedVideoThumbnailUri(videoUri, { allowRemoteDownload, headers });
     if (generatedUri) {
       return generatedUri;
     }
   }
 
-  const remoteThumbnailUri = getVideoThumbnailUri(item);
   if (remoteThumbnailUri) {
     return remoteThumbnailUri;
   }

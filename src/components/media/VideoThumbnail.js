@@ -29,14 +29,15 @@ export default function VideoThumbnail({
   }, [item, thumbnailUri, authToken]);
 
   const [generatedThumb, setGeneratedThumb] = useState(null);
+  const [remoteThumbLoadFailed, setRemoteThumbLoadFailed] = useState(false);
 
   useEffect(() => {
     let isMounted = true;
+    setRemoteThumbLoadFailed(false);
 
     getOrCreateVideoThumbnailUri(item, null, { token: authToken }).then((uri) => {
-      if (isMounted) {
-        setGeneratedThumb((current) => (current === uri ? current : uri));
-      }
+      if (!isMounted) return;
+      setGeneratedThumb((current) => (current === uri ? current : uri));
     });
 
     return () => {
@@ -45,14 +46,22 @@ export default function VideoThumbnail({
   }, [item, remoteThumbSource?.uri, authToken]);
 
   const displaySource =
-    generatedThumb && generatedThumb !== remoteThumbSource?.uri
+    generatedThumb
       ? { uri: generatedThumb }
-      : remoteThumbSource || (generatedThumb ? { uri: generatedThumb } : null);
+      : !remoteThumbLoadFailed
+      ? remoteThumbSource
+      : null;
 
   return (
     <View style={[styles.container, style]}>
       {displaySource ? (
-        <CachedImage source={displaySource} style={styles.media} resizeMode="cover" />
+        <CachedImage
+          source={displaySource}
+          style={styles.media}
+          resizeMode="cover"
+          placeholder={generatedThumb ? remoteThumbSource : undefined}
+          onError={() => setRemoteThumbLoadFailed(true)}
+        />
       ) : (
         <VideoFallback />
       )}

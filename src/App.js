@@ -1,6 +1,8 @@
 import React from "react";
 import {
   ActivityIndicator,
+  Alert,
+  BackHandler,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -22,6 +24,7 @@ import {
   discoverBackend,
   watchBackendNetworkChanges,
 } from "./services/backendDiscoveryService";
+import { resetTransientBackupSessionState } from "./services/backupAutoSyncService";
 import {
   installGlobalErrorHandlers,
   logError,
@@ -34,12 +37,14 @@ installGlobalErrorHandlers();
 logEvent("[APP_START]");
 
 function BackupAutoSyncController() {
-  const { authToken, currentUser, parentDevices, refreshDevices } = useProfile();
+  const { authToken, currentUser, parentDevices, refreshDevices, loadDeviceChildren } = useProfile();
 
-  useBackupAutoSync({ authToken, currentUser, parentDevices, refreshDevices });
+  useBackupAutoSync({ authToken, currentUser, parentDevices, refreshDevices, loadDeviceChildren });
 
   return null;
 }
+
+const navigationRef = React.createRef();
 
 function ThemedNavigation() {
   const { theme } = useTheme();
@@ -60,6 +65,7 @@ function ThemedNavigation() {
 
   return (
     <NavigationContainer
+      ref={navigationRef}
       theme={navigationTheme}
       onReady={() => logEvent("[CURRENT_ROUTE]", "Splash")}
       onStateChange={(state) => {
@@ -204,6 +210,34 @@ function BackendGate({ children }) {
 }
 
 export default function App() {
+  const exitBackPressRef = React.useRef(0);
+
+  React.useEffect(() => {
+    resetTransientBackupSessionState().catch(() => {});
+
+    const backSubscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (navigationRef.current?.canGoBack?.()) {
+        navigationRef.current.goBack();
+        return true;
+      }
+
+      const now = Date.now();
+      if (now - exitBackPressRef.current < 2000) {
+        BackHandler.exitApp();
+        return true;
+      }
+
+      exitBackPressRef.current = now;
+      Alert.alert("Exit App", "Are you sure you want to exit Family Media Hub?", [
+        { text: "Cancel", style: "cancel" },
+        { text: "Exit", onPress: () => BackHandler.exitApp() },
+      ]);
+      return true;
+    });
+
+    return () => backSubscription.remove();
+  }, []);
+
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <SafeAreaProvider>

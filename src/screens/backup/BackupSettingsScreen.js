@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import {
+  AppState,
+  ActivityIndicator,
   InteractionManager,
   Modal,
   ScrollView,
@@ -18,6 +20,11 @@ import { useProfile } from "../../context/ProfileContext";
 import { backupAutoSyncService } from "../../services/backupAutoSyncService";
 import { backupBackgroundTask } from "../../services/backupBackgroundTask";
 import { backupService } from "../../services/backupService";
+import {
+  ensureRegisteredDevice,
+  getLoggedInChildId,
+  getRegisteredDeviceId,
+} from "../../utils/deviceRegistration";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
 
@@ -56,18 +63,81 @@ const formatLastBackup = (value) => {
   });
 };
 
+const getBackupItemIdentity = (item = {}) => {
+  const candidates = [
+    item.id,
+    item.upload_id || item.uploadId,
+    item.sha256_hash || item.sha256Hash,
+    item.local_uri || item.localUri || item.uri,
+    item.file_path || item.filePath,
+    item.original_file_name || item.originalFileName || item.file_name || item.fileName || item.name,
+    `${item.file_name || item.fileName || item.name || ""}:${item.file_size || item.fileSize || item.size || 0}:${item.content_type || item.contentType || item.mimeType || ""}`,
+  ];
+
+  return String(candidates.find(Boolean) || "");
+};
+
+const dedupeBackupItems = (items = []) => {
+  const seen = new Set();
+
+  return (Array.isArray(items) ? items : []).filter((item) => {
+    const identity = getBackupItemIdentity(item);
+    if (!identity || seen.has(identity)) {
+      return false;
+    }
+
+    seen.add(identity);
+    return true;
+  });
+};
+
+const initialState = {
+  settings: null,
+  snapshot: { items: [], meta: {}, storageType: "pending" },
+  isScanning: false,
+  isTogglingSync: false,
+  scanMessage: "",
+  enableModalVisible: false,
+  draftMediaTypes: BACKUP_TYPES,
+  enableValidation: "",
+};
+
+function backupSettingsReducer(state, action) {
+  switch (action.type) {
+    case "SET_DATA":
+      return { ...state, settings: action.settings, snapshot: action.snapshot };
+    case "UPDATE_SETTINGS":
+      return { ...state, settings: action.settings };
+    case "SCAN_START":
+      return { ...state, isScanning: true, scanMessage: action.message || "Preparing sync..." };
+    case "SCAN_PROGRESS":
+      return { ...state, scanMessage: action.message };
+    case "SCAN_END":
+      return { ...state, isScanning: false, scanMessage: action.message };
+    case "TOGGLE_SYNC_START":
+      return { ...state, isTogglingSync: true, scanMessage: "" };
+    case "TOGGLE_SYNC_END":
+      return { ...state, isTogglingSync: false };
+    case "SHOW_MODAL":
+      return { ...state, enableModalVisible: true, draftMediaTypes: action.draftMediaTypes, enableValidation: "" };
+    case "HIDE_MODAL":
+      return { ...state, enableModalVisible: false, enableValidation: "" };
+    case "SET_DRAFT_MEDIA_TYPES":
+      return { ...state, draftMediaTypes: action.draftMediaTypes, enableValidation: "" };
+    case "SET_MODAL_VALIDATION":
+      return { ...state, enableValidation: action.message };
+    default:
+      return state;
+  }
+}
+
 export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
-  const { authToken, currentUser, parentDevices } = useAuth();
+  const { authToken, currentUser, parentDevices, refreshDevices, loadDeviceChildren } = useAuth();
   const { viewerProfile } = useProfile();
 
-  const [settings, setSettings] = useState(null);
-  const [snapshot, setSnapshot] = useState({ items: [], meta: {}, storageType: "pending" });
-  const [isScanning, setIsScanning] = useState(false);
-  const [isTogglingSync, setIsTogglingSync] = useState(false);
-  const [scanMessage, setScanMessage] = useState("");
-  const [enableModalVisible, setEnableModalVisible] = useState(false);
-  const [draftMediaTypes, setDraftMediaTypes] = useState(BACKUP_TYPES);
-  const [enableValidation, setEnableValidation] = useState("");
+  const [state, dispatch] = useReducer(backupSettingsReducer, initialState);
+  const { settings, snapshot, isScanning, isTogglingSync, scanMessage, enableModalVisible, draftMediaTypes, enableValidation } = state;
+  const pendingScanAfterSettingsRef = useRef(false);
 
   const isAutoSyncEnabled = Boolean(settings?.enabled);
   const mediaTypes = settings?.mediaTypes || [];
@@ -77,17 +147,12 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
   const hasSelectedBackupType = mediaTypes.some((type) => BACKUP_TYPES.includes(type));
   const canScanNow = isAutoSyncEnabled && hasSelectedBackupType && !isScanning;
 
-  const deviceId =
-    currentUser?.device_id ||
-    currentUser?.deviceId ||
-    currentUser?.device?.id ||
-    parentDevices?.[0]?.id ||
-    null;
+  const deviceId = getRegisteredDeviceId(currentUser, parentDevices);
 
-  const childId = currentUser?.child_id || currentUser?.childId || currentUser?.child?.id;
+  const childId = getLoggedInChildId(currentUser);
 
   const backupStats = useMemo(() => {
-    const items = snapshot.items || [];
+    const items = dedupeBackupItems(snapshot.items || []);
     const scannedStats = {
       photo: {
         count: Number(snapshot.meta?.last_autosync_photo_count || 0),
@@ -149,21 +214,37 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       }
     }
 
+    const photoUploadedCount = uploadedStats.photo.count;
+    const videoUploadedCount = uploadedStats.video.count;
+    const fileUploadedCount = uploadedStats.file.count;
+    const photoTotalCount = queuedStats.photo.count || scannedStats.photo.count;
+    const videoTotalCount = queuedStats.video.count || scannedStats.video.count;
+    const fileTotalCount = queuedStats.file.count || scannedStats.file.count;
+
     return {
       photo: {
-        uploadedCount: scannedStats.photo.count + uploadedStats.photo.count,
-        totalCount: scannedStats.photo.count + queuedStats.photo.count,
-        bytes: scannedStats.photo.bytes + queuedStats.photo.bytes,
+        uploadedCount: photoUploadedCount,
+        totalCount: photoTotalCount,
+        bytes:
+          queuedStats.photo.bytes > 0
+            ? queuedStats.photo.bytes
+            : scannedStats.photo.bytes,
       },
       video: {
-        uploadedCount: scannedStats.video.count + uploadedStats.video.count,
-        totalCount: scannedStats.video.count + queuedStats.video.count,
-        bytes: scannedStats.video.bytes + queuedStats.video.bytes,
+        uploadedCount: videoUploadedCount,
+        totalCount: videoTotalCount,
+        bytes:
+          queuedStats.video.bytes > 0
+            ? queuedStats.video.bytes
+            : scannedStats.video.bytes,
       },
       file: {
-        uploadedCount: scannedStats.file.count + uploadedStats.file.count,
-        totalCount: scannedStats.file.count + queuedStats.file.count,
-        bytes: scannedStats.file.bytes + queuedStats.file.bytes,
+        uploadedCount: fileUploadedCount,
+        totalCount: fileTotalCount,
+        bytes:
+          queuedStats.file.bytes > 0
+            ? queuedStats.file.bytes
+            : scannedStats.file.bytes,
       },
       queue: queueStats,
       totalCount: items.length,
@@ -171,28 +252,28 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     };
   }, [snapshot]);
 
-  const loadState = useCallback(async () => {
-    const [nextSettings, nextSnapshot] = await Promise.all([
-      backupAutoSyncService.getSettings(),
-      backupService.getQueueSnapshot(),
-    ]);
-
-    setSettings(nextSettings);
-    setSnapshot(nextSnapshot);
-  }, []);
-
   useEffect(() => {
     let isCancelled = false;
     let intervalId;
 
-    const task = InteractionManager.runAfterInteractions(() => {
-      if (isCancelled) {
-        return;
-      }
+    const loadState = async () => {
+      if (isCancelled) return;
+      const [nextSettings, nextSnapshot] = await Promise.all([
+        backupAutoSyncService.getSettings(),
+        backupService.getQueueSnapshot(),
+      ]);
 
-      loadState().catch(() => {});
+      if (!isCancelled) {
+        dispatch({ type: "SET_DATA", settings: nextSettings, snapshot: nextSnapshot });
+      }
+    };
+
+    const task = InteractionManager.runAfterInteractions(() => {
+      if (isCancelled) return;
+
+      loadState().catch(console.error);
       intervalId = setInterval(() => {
-        loadState().catch(() => {});
+        loadState().catch(console.error);
       }, 5000);
     });
 
@@ -203,7 +284,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         clearInterval(intervalId);
       }
     };
-  }, [loadState]);
+  }, []);
 
   const updateMediaType = async (type, enabled) => {
     if (!isAutoSyncEnabled) {
@@ -221,46 +302,32 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     const nextSettings = await backupAutoSyncService.updateSettings({
       mediaTypes: Array.from(nextMediaTypes),
     });
-    setSettings(nextSettings);
+    dispatch({ type: "UPDATE_SETTINGS", settings: nextSettings });
   };
 
   const toggleDraftMediaType = (type) => {
-    setEnableValidation("");
-    setDraftMediaTypes((current) => {
-      const nextTypes = new Set(current);
-
-      if (nextTypes.has(type)) {
-        nextTypes.delete(type);
-      } else {
-        nextTypes.add(type);
-      }
-
-      return Array.from(nextTypes);
-    });
+    const nextTypes = new Set(draftMediaTypes);
+    if (nextTypes.has(type)) {
+      nextTypes.delete(type);
+    } else {
+      nextTypes.add(type);
+    }
+    dispatch({ type: "SET_DRAFT_MEDIA_TYPES", draftMediaTypes: Array.from(nextTypes) });
   };
 
   const cancelEnableBackup = () => {
-    setEnableModalVisible(false);
-    setEnableValidation("");
-    setDraftMediaTypes(settings?.mediaTypes?.length ? settings.mediaTypes : BACKUP_TYPES);
-    setSettings((current) => ({
-      ...(current || {}),
-      enabled: false,
-    }));
+    dispatch({ type: "HIDE_MODAL" });
+    dispatch({ type: "UPDATE_SETTINGS", settings: { ...(settings || {}), enabled: false } });
   };
 
   const enableBackup = async () => {
-    if (draftMediaTypes.length < 1) {
-      setEnableValidation("Please select at least one backup type.");
-      setSettings((current) => ({
-        ...(current || {}),
-        enabled: false,
-      }));
+    if (!draftMediaTypes.length) {
+      dispatch({ type: "SET_MODAL_VALIDATION", message: "Please select at least one backup type." });
+      dispatch({ type: "UPDATE_SETTINGS", settings: { ...(settings || {}), enabled: false } });
       return;
     }
 
-    setIsTogglingSync(true);
-    setScanMessage("");
+    dispatch({ type: "TOGGLE_SYNC_START" });
 
     try {
       const nextSettings = await backupAutoSyncService.updateSettings({
@@ -268,10 +335,9 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         mediaTypes: draftMediaTypes,
       });
 
-      setSettings(nextSettings);
-      setEnableModalVisible(false);
-      setEnableValidation("");
-      setScanMessage("Auto sync enabled.");
+      dispatch({ type: "UPDATE_SETTINGS", settings: nextSettings });
+      dispatch({ type: "HIDE_MODAL" });
+      dispatch({ type: "SCAN_PROGRESS", message: "Auto sync enabled." });
 
       if (authToken && deviceId) {
         await backupBackgroundTask.saveContext({
@@ -285,65 +351,45 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         }).catch(() => {});
       }
 
-      await loadState();
+      // Polling will update state
     } catch (error) {
-      setScanMessage(`Error: ${error?.message || "Unable to enable backup."}`);
-      await loadState().catch(() => {});
+      dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to enable backup."}` });
+      // Polling will update state
     } finally {
-      setIsTogglingSync(false);
-      setTimeout(() => setScanMessage(""), 5000);
+      dispatch({ type: "TOGGLE_SYNC_END" });
+      setTimeout(() => dispatch({ type: "SCAN_PROGRESS", message: "" }), 5000);
     }
   };
 
-  const toggleAutoSync = async (enabled) => {
+  const toggleAutoSync = useCallback(async (enabled) => {
     if (isTogglingSync) {
       return;
     }
-
-    setIsTogglingSync(true);
-    setScanMessage("");
+    dispatch({ type: "TOGGLE_SYNC_START" });
 
     try {
       if (!enabled) {
-        setSettings((current) => ({
-          ...(current || {}),
-          enabled: false,
-        }));
-        setIsScanning(false);
+        dispatch({ type: "UPDATE_SETTINGS", settings: { ...(settings || {}), enabled: false } });
         await backupAutoSyncService.stopNow();
         await backupBackgroundTask.saveContext(null).catch(() => {});
         await backupBackgroundTask.unregister?.().catch(() => {});
-        setScanMessage("Auto sync stopped.");
-        await loadState();
+        dispatch({ type: "SCAN_PROGRESS", message: "Auto sync stopped." });
+        // Polling will update state
         return;
       }
-
-      setDraftMediaTypes(settings?.mediaTypes?.length ? settings.mediaTypes : BACKUP_TYPES);
-      setEnableValidation("");
-      setEnableModalVisible(true);
+      const draftTypes = settings?.mediaTypes?.length ? settings.mediaTypes : BACKUP_TYPES;
+      dispatch({ type: "SHOW_MODAL", draftMediaTypes: draftTypes });
     } catch (error) {
-      setScanMessage(`Error: ${error?.message || "Unable to update auto sync."}`);
-      await loadState().catch(() => {});
+      dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to update auto sync."}` });
+      // Polling will update state
     } finally {
-      setIsTogglingSync(false);
-      setTimeout(() => setScanMessage(""), 5000);
+      dispatch({ type: "TOGGLE_SYNC_END" });
+      setTimeout(() => dispatch({ type: "SCAN_PROGRESS", message: "" }), 5000);
     }
-  };
+  }, [isTogglingSync, settings?.mediaTypes]);
 
-  const scanNow = async () => {
+  const scanNow = useCallback(async () => {
     if (isScanning) return;
-
-    if (!deviceId || deviceId === null) {
-      Alert.alert(
-        "Device Registration Required",
-        "This device must be linked to your family account to start a backup.",
-        [
-          { text: "Go to Profile", onPress: () => navigation.navigate("Profile") },
-          { text: "Cancel", style: "cancel" },
-        ]
-      );
-      return;
-    }
 
     if (!isAutoSyncEnabled) {
       Alert.alert(
@@ -357,12 +403,6 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       return;
     }
 
-    if (!hasSelectedBackupType) {
-      setScanMessage("Select at least one backup type.");
-      setTimeout(() => setScanMessage(""), 5000);
-      return;
-    }
-
     if (!authToken) {
       Alert.alert(
         "Session Required",
@@ -372,95 +412,175 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       return;
     }
 
-    setIsScanning(true);
-    setScanMessage("Preparing sync...");
+    dispatch({ type: "SCAN_START" });
+
+    let resolvedDeviceId = deviceId;
 
     try {
-      // Check and request gallery permission professionally
-      const currentStatus = await backupAutoSyncService.getPermissionStatus();
-      let permission = currentStatus;
+      dispatch({ type: "SCAN_PROGRESS", message: "Checking device registration..." });
+      resolvedDeviceId = await ensureRegisteredDevice({
+        authToken,
+        currentUser,
+        parentDevices,
+        refreshDevices,
+        childId,
+        loadDeviceChildren,
+      });
+    } catch (error) {
+      const message = `Device registration failed: ${error?.message || "Unable to register this device."}`;
+      dispatch({ type: "SCAN_END", message });
+      return;
+    }
 
-      if (!currentStatus.granted && currentStatus.accessPrivileges !== "limited") {
-        setScanMessage("Checking photo access...");
-        permission = await backupAutoSyncService.requestPermission();
-      }
-
-      const hasAccess = permission.granted || permission.accessPrivileges === "limited";
-
-      if (!hasAccess) {
-        setIsScanning(false);
-        Alert.alert(
-          "Gallery Access Required",
-          "To back up your media, Family Media Hub needs permission to access your photo library. You can manage this in Settings.",
-          [
-            { text: "Not Now", style: "cancel" },
-            { text: "Open Settings", onPress: () => Linking.openSettings() },
-          ]
-        );
-        setScanMessage("Scan failed: Photo permission denied.");
-        return;
-      }
-
-      setScanMessage(
-        permission.accessPrivileges === "limited"
-          ? "Syncing selected photos..."
-          : "Scanning media library..."
+    if (!resolvedDeviceId) {
+      Alert.alert(
+        "Device Registration Required",
+        "This device must be linked to your family account to start a backup.",
+        [
+          { text: "Go to Profile", onPress: () => navigation.navigate("Profile") },
+          { text: "Cancel", style: "cancel" },
+        ]
       );
+      dispatch({ type: "SCAN_END", message: "Scan failed: Device registration required." });
+      return;
+    }
+
+    if (!hasSelectedBackupType) {
+      dispatch({ type: "SCAN_END", message: "Select at least one backup type." });
+      setTimeout(() => dispatch({ type: "SCAN_PROGRESS", message: "" }), 5000);
+      return;
+    }
+
+    try {
+      // Permission gating per media type (Google Photos-like behavior)
+      const typesToCheck = [
+        ...(photos ? ["photo"] : []),
+        ...(videos ? ["video"] : []),
+      ];
+
+      // If user enabled both photos and videos, we may need at least one readable type.
+      for (const t of typesToCheck) {
+        const perm = await backupAutoSyncService.ensureMediaTypePermission({
+          type: t,
+          shouldRequestIfLimited: true,
+        });
+
+        const hasReadable = Boolean(perm?.granted || perm?.accessPrivileges === "limited");
+        if (!hasReadable) {
+          Alert.alert(
+            "Gallery Access Required",
+            "To back up your media, Family Media Hub needs permission to access your photo library. You can manage this in Settings.",
+            [
+              { text: "Not Now", style: "cancel" },
+              {
+                text: "Open Settings",
+                onPress: () => {
+                  pendingScanAfterSettingsRef.current = true;
+                  Linking.openSettings();
+                },
+              },
+            ]
+          );
+          dispatch({ type: "SCAN_END", message: `Scan failed: ${t === "video" ? "Video" : "Photo"} permission denied.` });
+          return;
+        }
+      }
+
+
+      // Requirement: Prevent duplicate backups.
+      // Fetch the list of existing backups from the server first.
+      dispatch({ type: "SCAN_PROGRESS", message: "Checking for existing backups..." });
+      let existingBackups = [];
+      try {
+        existingBackups = await backupService.listBackups(authToken);
+        const message = `Found ${existingBackups.length} existing backups. Scanning for new items...`;
+        dispatch({ type: "SCAN_PROGRESS", message });
+      } catch (error) {
+        dispatch({ type: "SCAN_PROGRESS", message: "Could not fetch existing backups. Scan may include duplicates." });
+      }
+
+      dispatch({ type: "SCAN_PROGRESS", message: "Scanning media library..." });
 
       // Refresh local state to show activity
-      await loadState().catch(() => {});
+      // Polling will update state
 
       const scanResult = await backupAutoSyncService.scanMediaNow({
-        deviceId,
+        deviceId: resolvedDeviceId,
         childId,
         settings,
+        existingBackups, // Pass the list for duplicate checking
       });
-
       if (!scanResult || scanResult.error) {
-        setScanMessage(`Scan failed: ${scanResult.error}`);
-        await loadState();
+        dispatch({ type: "SCAN_END", message: `Scan failed: ${scanResult.error}` });
         return;
       }
-
       if (scanResult.skippedReason) {
-        setScanMessage(scanResult.skippedReason);
-        await loadState();
+        dispatch({ type: "SCAN_END", message: scanResult.skippedReason });
         return;
       }
 
       const queuedCount = Number(scanResult.queued?.length || 0);
-      setScanMessage(`Scan complete: Found ${scanResult.scanned} items. Uploading backup...`);
-      await loadState();
+      dispatch({ type: "SCAN_PROGRESS", message: `Scan complete: Found ${scanResult.scanned} items. Uploading backup...` });
 
       const completed = await backupService.resumeQueue(authToken, {
         mediaTypes: settings?.mediaTypes || [],
         shouldContinue: async () => backupAutoSyncService.isEnabled(),
         onProgress: async (progress) => {
-          setScanMessage(
+          const message =
             progress?.item?.file_name
               ? `Uploading ${progress.item.file_name}...`
-              : "Uploading backup..."
-          );
-          await loadState().catch(() => {});
+              : "Uploading backup...";
+          dispatch({ type: "SCAN_PROGRESS", message });
+          // Polling will update state
         },
       });
 
       const completedCount = Number(completed?.length || 0);
-
-      setScanMessage(
+      const finalMessage =
         completedCount > 0
           ? `Backup complete: ${completedCount} files uploaded.${queuedCount ? ` ${queuedCount} new items queued.` : ""}`
-          : `Scan complete: ${scanResult.scanned} items found. Upload will continue automatically.`
-      );
-
-      await loadState();
+          : `Scan complete: ${scanResult.scanned} items found. Upload will continue automatically.`;
+      dispatch({ type: "SCAN_END", message: finalMessage });
     } catch (error) {
-      setScanMessage(`Error: ${error?.message || "Unknown error"}`);
+      dispatch({ type: "SCAN_END", message: `Error: ${error?.message || "Unknown error"}` });
     } finally {
-      setIsScanning(false);
-      setTimeout(() => setScanMessage(""), 5000);
+      setTimeout(() => dispatch({ type: "SCAN_PROGRESS", message: "" }), 5000);
     }
-  };
+  }, [
+    authToken,
+    childId,
+    currentUser,
+    deviceId,
+    hasSelectedBackupType,
+    isAutoSyncEnabled,
+    isScanning,
+    loadDeviceChildren,
+    navigation,
+    parentDevices,
+    refreshDevices,
+    settings,
+    toggleAutoSync,
+  ]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", async (state) => {
+      if (state !== "active" || !pendingScanAfterSettingsRef.current || isScanning) {
+        return;
+      }
+
+      const permission = await backupAutoSyncService.getPermissionStatus().catch(() => null);
+      const hasAccess = Boolean(permission?.granted || permission?.accessPrivileges === "limited");
+
+      if (!hasAccess) {
+        return;
+      }
+
+      pendingScanAfterSettingsRef.current = false;
+      scanNow();
+    });
+
+    return () => subscription.remove?.();
+  }, [isScanning, scanNow]);
 
   const showSkippedList = () => {
     const list = snapshot.meta?.last_autosync_skipped_list;
@@ -494,7 +614,11 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         : `Last backup: ${formatLastBackup(snapshot.meta?.last_autosync_at)}`;
 
   return (
-    <View style={styles.container}>
+    <View style={styles.container}>{
+      !settings ? (
+        <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#5B3FFF" /></View>
+      ) : (
+      <>
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
         <View style={styles.header}>
           <TouchableOpacity
@@ -740,6 +864,8 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           </View>
         </View>
       </Modal>
+      </>
+      )}
     </View>
   );
 }
@@ -783,6 +909,11 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: "#FFFFFF",
+  },
+  loadingContainer: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
   },
   content: {
     paddingTop: spacing.xxl,

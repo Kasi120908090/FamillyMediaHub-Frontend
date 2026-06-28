@@ -5,9 +5,28 @@ import { apiRequest } from "../services/api";
 
 const STORAGE_PREFIX = "@family-media-hub/video-progress";
 const RESUME_MAP_KEY = "resumeMap";
-export const MIN_RESUME_SECONDS = 10;
+export const MIN_RESUME_SECONDS = 0.5;
 export const END_CLEAR_REMAINING_SECONDS = 30;
 export const COMPLETE_REMAINING_SECONDS = 15;
+
+const LOCAL_PROGRESS_PREFIXES = ["file://", "content://", "ph://", "data:", "/data/", "/storage/", "/sdcard/"];
+
+const isLocalProgressKey = (value) => {
+  const normalized = String(value || "");
+  if (!normalized) return false;
+
+  return LOCAL_PROGRESS_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+};
+
+const getRemoteProgressKey = (itemOrKey) => {
+  const mediaId = getMediaItemId(itemOrKey);
+  if (mediaId) {
+    return String(mediaId);
+  }
+
+  const videoKey = getVideoProgressVideoKey(itemOrKey);
+  return videoKey && !isLocalProgressKey(videoKey) ? String(videoKey) : null;
+};
 
 export const getVideoProgressOwnerKey = (user) => {
   const accountType = user?.account_type || user?.accountType || user?.role || "user";
@@ -25,9 +44,15 @@ export const getVideoProgressVideoKey = (itemOrKey) => {
   return String(
     getMediaItemId(itemOrKey) ||
       itemOrKey?.file_path ||
+      itemOrKey?.backup_file_path ||
       itemOrKey?.storage_path ||
+      itemOrKey?.local_uri ||
+      itemOrKey?.localUri ||
+      itemOrKey?.previewUri ||
+      itemOrKey?.backup_id ||
       itemOrKey?.uri ||
       itemOrKey?.url ||
+      itemOrKey?.download_url ||
       itemOrKey?.original_file_name ||
       ""
   );
@@ -184,11 +209,13 @@ export const shouldOfferResume = (progress, expectedMediaId = null) => {
   const position = Number(progress?.lastPosition ?? progress?.positionSeconds ?? 0);
   const duration = Number(progress?.duration ?? progress?.durationSeconds ?? 0);
 
-  if (!savedMediaId) return false;
-  if (currentMediaId && savedMediaId !== currentMediaId) return false;
   if (progress?.completed) return false;
-  if (position <= MIN_RESUME_SECONDS) return false;
-  if (!duration || position >= duration - END_CLEAR_REMAINING_SECONDS) return false;
+  if (position < MIN_RESUME_SECONDS) return false;
+  if (!savedMediaId && !currentMediaId) return false;
+  if (currentMediaId && savedMediaId && savedMediaId !== currentMediaId) return false;
+
+  const resumeCutoff = duration > END_CLEAR_REMAINING_SECONDS ? duration - END_CLEAR_REMAINING_SECONDS : Number.POSITIVE_INFINITY;
+  if (duration > 0 && position >= resumeCutoff) return false;
   return true;
 };
 
@@ -295,18 +322,18 @@ const clearVideoProgressLocal = async (owner, itemOrKey) => {
 
 const loadVideoProgressRemote = async (owner, itemOrKey, options = {}) => {
   const { token } = getDistributedOptions(options);
-  const videoKey = getVideoProgressVideoKey(itemOrKey);
+  const remoteKey = getRemoteProgressKey(itemOrKey);
 
-  if (!token || !videoKey) {
+  if (!token || !remoteKey) {
     return null;
   }
 
   try {
-    const response = await apiRequest(ENDPOINTS.media.videoProgress(videoKey), { token });
-    const progress = normalizeProgress(response, videoKey);
-    if (shouldOfferResume(progress, videoKey)) {
+    const response = await apiRequest(ENDPOINTS.media.videoProgress(remoteKey), { token });
+    const progress = normalizeProgress(response, remoteKey);
+    if (shouldOfferResume(progress, remoteKey)) {
       console.log("[VideoProgress] Remote resume loaded", {
-        videoKey,
+        remoteKey,
         mediaId: progress.mediaId,
         positionSeconds: progress.positionSeconds,
         durationSeconds: progress.durationSeconds,
@@ -315,7 +342,7 @@ const loadVideoProgressRemote = async (owner, itemOrKey, options = {}) => {
     }
 
     console.log("[VideoProgress] Remote progress not resumable", {
-      videoKey,
+      remoteKey,
       response,
       progress,
     });
@@ -328,20 +355,20 @@ const loadVideoProgressRemote = async (owner, itemOrKey, options = {}) => {
 
 const saveVideoProgressRemote = async (owner, itemOrKey, progress, options = {}) => {
   const { token } = getDistributedOptions(options);
-  const videoKey = getVideoProgressVideoKey(itemOrKey);
+  const remoteKey = getRemoteProgressKey(itemOrKey);
 
-  if (!token || !videoKey) {
+  if (!token || !remoteKey) {
     return;
   }
 
-  const normalized = normalizeProgress(progress, videoKey);
+  const normalized = normalizeProgress(progress, remoteKey);
 
   try {
-    await apiRequest(ENDPOINTS.media.videoProgress(videoKey), {
+    await apiRequest(ENDPOINTS.media.videoProgress(remoteKey), {
       method: "PUT",
       token,
       body: {
-        video_key: videoKey,
+        video_key: remoteKey,
         media_id: getMediaItemId(itemOrKey) || undefined,
         owner_key: typeof owner === "string" ? owner : getVideoProgressOwnerKey(owner),
         last_position: normalized.positionSeconds,
@@ -360,14 +387,14 @@ const saveVideoProgressRemote = async (owner, itemOrKey, progress, options = {})
 
 const clearVideoProgressRemote = async (owner, itemOrKey, options = {}) => {
   const { token } = getDistributedOptions(options);
-  const videoKey = getVideoProgressVideoKey(itemOrKey);
+  const remoteKey = getRemoteProgressKey(itemOrKey);
 
-  if (!token || !videoKey) {
+  if (!token || !remoteKey) {
     return;
   }
 
   try {
-    await apiRequest(ENDPOINTS.media.videoProgress(videoKey), {
+    await apiRequest(ENDPOINTS.media.videoProgress(remoteKey), {
       method: "DELETE",
       token,
     });

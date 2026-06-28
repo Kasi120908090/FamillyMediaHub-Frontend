@@ -3,11 +3,10 @@ import { apiRequest } from "../api";
 import { createBackupLogger } from "../../utils/backupLogger";
 import {
   CHUNK_SIZE_NORMAL,
-  createFileBlob,
+  createFileChunk,
   getAdaptiveChunkSize,
   getUploadSpeed,
   shouldEmitProgress,
-  sliceBlob,
 } from "../upload/chunkUploadUtils";
 
 const logger = createBackupLogger("ChunkUploader");
@@ -48,24 +47,6 @@ export class ChunkUploader {
     let lastBytes = bytesReceived;
     let lastEmittedAt = 0;
     let lastEmittedBytes = bytesReceived;
-    logger.backup("BACKUP_FILE_BLOB_CREATE_START", getUploadContext(item, uploadId));
-    let fileBlob;
-    try {
-      fileBlob = await createFileBlob(item.local_uri);
-      logger.backup("BACKUP_FILE_BLOB_CREATE_SUCCESS", getUploadContext(item, uploadId, {
-        responseBody: {
-          blobSize: fileBlob?.size ?? null,
-          blobType: fileBlob?.type || null,
-        },
-      }));
-    } catch (error) {
-      logger.backupError("BACKUP_FILE_BLOB_CREATE_FAILED", getUploadContext(item, uploadId, {
-        responseBody: error?.message,
-        stackTrace: error?.stack,
-      }));
-      throw error;
-    }
-
     const chunkCount = Math.ceil(fileSize / Math.max(1, chunkSize));
 
     while (bytesReceived < fileSize) {
@@ -79,7 +60,12 @@ export class ChunkUploader {
       const start = bytesReceived;
       const end = start + length - 1;
       const chunkIndex = Math.floor(start / Math.max(1, chunkSize));
-      const chunkBlob = sliceBlob(fileBlob, start, start + length, item.content_type || "application/octet-stream");
+      const chunkBlob = await createFileChunk(
+        item.local_uri,
+        start,
+        start + length,
+        item.content_type || "application/octet-stream"
+      );
       const backupLogContext = getUploadContext(item, uploadId, {
         chunkIndex,
         chunkCount,

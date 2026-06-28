@@ -11,8 +11,16 @@ import {
   TouchableOpacity,
   View,
   Animated, // Import Animated
+  AppState,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import NetInfo from "@react-native-community/netinfo";
+
+
+
+
+
+import { Ionicons } from "@expo/vector-icons"; // (existing import)
+
 import MediaViewer from "../../components/media/MediaViewer"; // Import MediaViewer
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import { ErrorModal, SuccessModal, UploadProgressModal } from "../../components/modals";
@@ -20,9 +28,18 @@ import { UploadSuccessModal } from "../../components/upload";
 import { softShadow, ui } from "../../components/media/MediaDesign";
 import { mediaService } from "../../services/mediaService";
 import PermissionManager from "../../services/PermissionManager";
+import { UploadStates } from "../../services/upload/UploadStateMachine";
+import UploadCoordinator from "../../services/upload/UploadCoordinator";
 import { useAuth } from "../../hooks/useAuth";
 import useUploadPicker from "../../hooks/useUploadPicker";
+import { apiRequest } from "../../services/api";
+import { ENDPOINTS } from "../../config/endpoints";
+
+
+
+
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
+
 import { isParentAdminReady } from "../../utils/auth";
 import {
   getUploadFileExtension,
@@ -105,10 +122,15 @@ const mergeSelectedFiles = (currentFiles, newFiles) => {
 };
 
 // Reusable premium UI components (UI-only, no logic changes)
-const UploadHeader = ({ stats = {} }) => {
+const UploadHeader = ({ stats = {}, onBack }) => {
   const { totalUploaded = 0, pendingCount = 0, failedCount = 0 } = stats;
   return (
     <View style={styles.headerWrap} accessibilityRole="header">
+      {onBack && (
+        <TouchableOpacity onPress={onBack} style={styles.backButton}>
+          <Ionicons name="arrow-back" size={24} color={ui.ink} />
+        </TouchableOpacity>
+      )}
       <View style={styles.headerTitleRow}>
         <Text style={styles.headerTitle}>Upload Center</Text>
         <Text style={styles.headerSubtitle}>Manage uploads, backups and media transfers</Text>
@@ -195,25 +217,37 @@ const AnimatedPreviewCard = React.memo(function AnimatedPreviewCard({
   onPress, // For opening full-screen viewer
 }) {
   const animValue = useRef(new Animated.Value(0)).current;
+  const isMounted = useRef(true);
 
   useEffect(() => {
+    isMounted.current = true;
+    let anim;
     if (isRemoving) {
-      Animated.timing(animValue, {
+      anim = Animated.timing(animValue, {
         toValue: 0,
         duration: 250, // Exit animation duration
         useNativeDriver: true,
-      }).start(() => {
-        onAnimationEnd(file.uri); // Notify parent to actually remove
+      });
+      anim.start(() => {
+        if (isMounted.current) {
+          onAnimationEnd(file.uri); // Notify parent to actually remove
+        }
       });
     } else {
       // Entry animation
-      Animated.spring(animValue, {
+      anim = Animated.spring(animValue, {
         toValue: 1,
         damping: 15,
         stiffness: 100,
         useNativeDriver: true,
-      }).start();
+      });
+      anim.start();
     }
+
+    return () => {
+      isMounted.current = false;
+      anim?.stop();
+    };
   }, [isRemoving, animValue, onAnimationEnd, file.uri]);
 
   const animatedStyle = {
@@ -324,8 +358,8 @@ export default function UploadScreen({ navigation, route }) {
   const [activeUploadChunk, setActiveUploadChunk] = useState(0);
   const [activeUploadChunksTotal, setActiveUploadChunksTotal] = useState(0);
   const [isCancellingUpload, setIsCancellingUpload] = useState(false);
-  const uploadAbortControllerRef = useRef(null);
-  const uploadCancelRequestedRef = useRef(false);
+
+  // Coordinator-driven (no UploadScreen-managed NetInfo/AppState resume)
   const permissionRequestRef = useRef(false);
   const pickerOpenRef = useRef(false);
   const uploadInFlightRef = useRef(false);
@@ -336,11 +370,30 @@ export default function UploadScreen({ navigation, route }) {
   const activeUploadModeRef = useRef("standard");
   const activeUploadFileNameClearTimeoutRef = useRef(null);
   const [activeUploadFileName, setActiveUploadFileName] = useState("");
+  const autoPickerTriggeredRef = useRef(false);
   const [activeUploadIndex, setActiveUploadIndex] = useState(0);
   const [activeUploadTotal, setActiveUploadTotal] = useState(0);
   const [previewViewerVisible, setPreviewViewerVisible] = useState(false); // State for preview viewer visibility
   const [previewViewerIndex, setPreviewViewerIndex] = useState(0); // State for preview viewer initial index
+  const isMountedRef = useRef(true);
   const [uploadFeedback, setUploadFeedback] = useState(null);
+
+
+
+
+  const machineStateToTitleWithNetwork = useCallback(
+
+    (state) => {
+      if (state === UploadStates.WAITING_FOR_NETWORK) {
+        return "Waiting for Network";
+      }
+      return machineStateToTitle(state);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [machineStateToTitle]
+  );
+
+
 
   const isParentAccount = isParentAdminReady(currentUser);
   const loggedInChildId =
@@ -364,12 +417,16 @@ export default function UploadScreen({ navigation, route }) {
   }, [isParentAccount, refreshDevices]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     const normalizedInitialCategory = initialCategory ? normalizeUploadCategory(initialCategory) : null;
     if (normalizedInitialCategory && normalizedInitialCategory !== category) {
       setCategory(normalizedInitialCategory);
       setSelectedFiles([]);
     }
   }, [category, initialCategory]);
+
+
+
 
   const childOptions = useMemo(() => {
     if (!isParentAccount) {
@@ -381,6 +438,53 @@ export default function UploadScreen({ navigation, route }) {
 
   const uploadInProgress = isUploadStarting;
   const canShowCancelUpload = isUploadStarting && !isViewOnly;
+
+
+  const machineStateToTitle = useCallback(
+    (state) => {
+      switch (state) {
+        case UploadStates.INITIALIZING:
+          return "Preparing upload";
+        case UploadStates.UPLOADING:
+          return activeUploadMode === "chunked"
+            ? "Uploading large video"
+            : "Uploading";
+        case UploadStates.RETRYING:
+          return "Retrying upload";
+        case UploadStates.RESUMING:
+          return "Resuming upload";
+        case UploadStates.VERIFYING:
+          return "Verifying";
+        case UploadStates.COMPLETING:
+          return "Completing";
+        case UploadStates.COMPLETE:
+          return "Upload complete";
+        case UploadStates.FAILED:
+          return "Upload failed";
+        case UploadStates.CANCELLED:
+          return "Upload cancelled";
+        default:
+          return "Uploading";
+      }
+    },
+    [activeUploadMode]
+  );
+
+
+  // machineStateToTitle now derived from coordinator-backed state
+
+
+  const machinePhaseText = useCallback((state) => {
+    // Keep UploadProgressModal’s formatting (it uppercases first char and replaces underscores).
+    return String(state || "").toLowerCase();
+  }, []);
+
+
+
+
+
+
+
 
   useEffect(() => {
     if (!isParentAccount) {
@@ -397,10 +501,13 @@ export default function UploadScreen({ navigation, route }) {
 
   useEffect(() => {
     return () => {
+      isMountedRef.current = false;
       if (activeUploadFileNameClearTimeoutRef.current) {
         clearTimeout(activeUploadFileNameClearTimeoutRef.current);
         activeUploadFileNameClearTimeoutRef.current = null;
       }
+      // Ensure AbortController is cleaned up on unmount if an upload is in flight
+      uploadAbortControllerRef.current?.abort();
     };
   }, []);
 
@@ -469,7 +576,7 @@ export default function UploadScreen({ navigation, route }) {
     [showPermissionDeniedAlert]
   );
 
-  const handlePickFile = async (overrideCategory) => {
+  const handlePickFile = useCallback(async (overrideCategory) => {
     if (isPickingFile || pickerOpenRef.current || isPermissionRequesting || uploadInProgress) {
       return;
     }
@@ -503,20 +610,33 @@ export default function UploadScreen({ navigation, route }) {
       pickerOpenRef.current = false;
       setIsPickingFile(false);
     }
-  };
+  }, [
+    isPickingFile,
+    isPermissionRequesting,
+    uploadInProgress,
+    category,
+    isViewOnly,
+    ensureUploadPermissions,
+    pickUploadFiles,
+  ]);
 
   useEffect(() => {
-    if (openPicker && initialCategory) {
+    if (openPicker && initialCategory && !autoPickerTriggeredRef.current) {
       handlePickFile(normalizeUploadCategory(initialCategory));
+      autoPickerTriggeredRef.current = true;
     }
-  }, [openPicker, initialCategory]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openPicker, initialCategory, handlePickFile]);
 
-  const handleRemoveFile = useCallback((indexToRemove) => {
+  const handleRemoveFile = useCallback(
+    (indexToRemove) => {
     const fileToRemove = selectedFiles[indexToRemove];
     if (fileToRemove) {
       setPendingRemovalFiles((prev) => new Set(prev).add(fileToRemove.uri));
     }
-  }, [selectedFiles]);
+    },
+    [selectedFiles]
+  );
 
   const handleAnimationEnd = useCallback((fileUri) => {
     setSelectedFiles((prev) => prev.filter((file) => file.uri !== fileUri));
@@ -527,10 +647,13 @@ export default function UploadScreen({ navigation, route }) {
     });
   }, []);
 
-  const handleOpenPreviewViewer = useCallback((index) => {
-    setPreviewViewerIndex(index);
-    setPreviewViewerVisible(true);
-  }, []);
+  const handleOpenPreviewViewer = useCallback(
+    (index) => {
+      setPreviewViewerIndex(index);
+      setPreviewViewerVisible(true);
+    },
+    [] // No dependencies, this function is stable
+  );
 
   const handleClosePreviewViewer = useCallback(() => setPreviewViewerVisible(false), []);
 
@@ -551,7 +674,7 @@ export default function UploadScreen({ navigation, route }) {
     }
   }, [navigation, uploadFeedback]);
 
-  const handleUpload = async () => {
+  const handleUpload = useCallback(async () => {
     if (uploadInProgress || uploadInFlightRef.current) {
       return;
     }
@@ -607,7 +730,9 @@ export default function UploadScreen({ navigation, route }) {
     setUploadTotalBytes(totalUploadBytes);
 
     // Requirement 6: Initial trace for the upload batch
-    console.log("[UploadScreen] Starting batch upload for", selectedFiles.length, "items.");
+    if (__DEV__) {
+      console.log("[UploadScreen] Starting batch upload for", selectedFiles.length, "items.");
+    }
 
     try {
       if (uploadCancelRequestedRef.current || abortController?.signal?.aborted) {
@@ -616,9 +741,12 @@ export default function UploadScreen({ navigation, route }) {
         throw abortError;
       }
 
+      syncMachineState(UploadStates.INITIALIZING);
+
       for (let fileIndex = 0; fileIndex < selectedFiles.length; fileIndex += 1) {
         let file = selectedFiles[fileIndex];
         const uploadId = createUploadId();
+
 
         // Requirement 4: Validate selected media object before uploading.
         // Native FormData requires 'uri', 'name', and 'type' to be valid for file parts.
@@ -658,7 +786,9 @@ export default function UploadScreen({ navigation, route }) {
         setUploadPhase("preparing");
         setActiveUploadChunk(0);
         setActiveUploadChunksTotal(0);
+        syncMachineState(UploadStates.INITIALIZING);
         const completedProgress = totalUploadBytes > 0
+
           ? completedBytesBeforeFile / totalUploadBytes
           : fileIndex / selectedFiles.length;
         lastProgressRef.current = completedProgress;
@@ -668,7 +798,9 @@ export default function UploadScreen({ navigation, route }) {
         setUploadProgress(completedProgress);
 
         // Requirement 6: Log the media object specifically
-        console.log(`[UploadScreen] Dispatching item ${fileIndex + 1}/${selectedFiles.length}:`, file);
+        if (__DEV__) {
+          console.log(`[UploadScreen] Dispatching item ${fileIndex + 1}/${selectedFiles.length}:`, file);
+        }
 
         // Requirement 2 & 5: Construct payload matching backend API contract.
         // We include 'media_type' and 'file' field names as per backend requirements.
@@ -689,12 +821,13 @@ export default function UploadScreen({ navigation, route }) {
         const cleanPayload = Object.fromEntries(
           Object.entries(payload).filter(([_, v]) => v !== undefined && v !== null)
         );
-        // The file is already part of cleanPayload. No need to re-attach.
 
-        console.log("[UploadScreen] FormData Fields:", Object.keys(cleanPayload));
-        console.log("[UploadScreen] Payload Summary (Redacted):",
-          JSON.stringify({ ...cleanPayload, file: `[File: ${file.name}]` }, null, 2)
-        );
+        if (__DEV__) {
+          console.log("[UploadScreen] FormData Fields:", Object.keys(cleanPayload));
+          console.log("[UploadScreen] Payload Summary (Redacted):",
+            JSON.stringify({ ...cleanPayload, file: `[File: ${file.name}]` }, null, 2)
+          );
+        }
 
         await uploadMedia(cleanPayload, {
           signal: abortController?.signal,
@@ -707,6 +840,9 @@ export default function UploadScreen({ navigation, route }) {
             setActiveUploadMode(mode || "standard");
             setActiveUploadChunksTotal(Number(totalChunks || 0));
             setActiveUploadChunk(0);
+
+            // State machine driving (no duplicate retry/resume logic)
+            syncMachineState(UploadStates.UPLOADING);
           },
           onProgress: ({ progress, uploadedBytes, totalBytes, uploadSpeedBps, uploadedChunks, totalChunks, phase }) => {
             const itemProgress = Math.max(0, Math.min(1, Number(progress) || 0));
@@ -749,6 +885,16 @@ export default function UploadScreen({ navigation, route }) {
 
             if (phase) {
               setUploadPhase(phase);
+              // Map existing upload phases into state machine states
+              if (String(phase).toLowerCase() === "retrying") {
+                syncMachineState(UploadStates.RETRYING);
+              } else if (String(phase).toLowerCase() === "resuming") {
+                syncMachineState(UploadStates.RESUMING);
+              } else if (String(phase).toLowerCase() === "starting") {
+                syncMachineState(UploadStates.INITIALIZING);
+              } else if (String(phase).toLowerCase() === "uploading") {
+                syncMachineState(UploadStates.UPLOADING);
+              }
             }
             if (uploadedChunks !== undefined || totalChunks !== undefined) {
               setActiveUploadChunk(Number(uploadedChunks || 0));
@@ -756,6 +902,7 @@ export default function UploadScreen({ navigation, route }) {
             }
           },
         });
+
 
         const completedBytesAfterFile = totalUploadBytes > 0
           ? Math.min(totalUploadBytes, completedBytesBeforeFile + currentFileSize)
@@ -769,7 +916,13 @@ export default function UploadScreen({ navigation, route }) {
         setUploadTransferredBytes(completedBytesAfterFile);
         setUploadProgress(completedOverallProgress);
         setUploadPhase("complete");
+
+        // State machine completion
+        syncMachineState(UploadStates.VERIFYING);
+        syncMachineState(UploadStates.COMPLETING);
+        syncMachineState(UploadStates.COMPLETE);
       }
+
 
       const uploadedCount = selectedFiles.length;
       const destinationTab =
@@ -792,20 +945,25 @@ export default function UploadScreen({ navigation, route }) {
       setSelectedFiles([]);
     } catch (error) {
       if (uploadCancelRequestedRef.current || error?.name === "AbortError") {
+        syncMachineState(UploadStates.CANCELLED);
         setUploadFeedback({
           type: "cancelled",
           title: "Upload cancelled",
           message: "Your upload was cancelled.",
         });
       } else {
+        syncMachineState(UploadStates.FAILED);
+
         // Requirement 6 & 7: Log error details and show exact backend validation message.
         const status = error.status;
         const data = error.data;
 
-        console.error(`[UploadScreen] Upload failed. Status: ${status}`);
-        console.error(`[UploadScreen] Error message:`, error?.message || error);
-        console.error(`[UploadScreen] Error name:`, error?.name);
-        console.error(`[UploadScreen] Backend data:`, data ? JSON.stringify(data, null, 2) : data);
+        console.error("[UploadScreen] Upload failed:", error);
+        if (__DEV__) {
+          console.error(`[UploadScreen] Upload failed. Status: ${status}`);
+          console.error(`[UploadScreen] Error name:`, error?.name);
+          console.error(`[UploadScreen] Backend data:`, data ? JSON.stringify(data, null, 2) : "No data");
+        }
 
         // The api.js already formats validation errors into error.message
         const backendMessage = error.message;
@@ -843,9 +1001,24 @@ export default function UploadScreen({ navigation, route }) {
         setActiveUploadFileName("");
       }, 100);
     }
-  };
+  }, [
+    uploadInProgress,
+    isViewOnly,
 
-  const handleCancelUpload = async () => {
+    isParentAccount,
+    loggedInChildId,
+    selectedFiles,
+    ensureUploadPermissions,
+    category,
+    selectedUploadChildId,
+    selectedDeviceId,
+    uploadMedia,
+    cancelMediaUpload, // Added from outer scope
+    setUploadFeedback, // Added for consistency
+  ]);
+
+  const handleCancelUpload = useCallback(async () => {
+
     const uploadIdToCancel = activeUploadIdRef.current || activeUploadId;
     const uploadModeToCancel = activeUploadModeRef.current || activeUploadMode;
 
@@ -872,7 +1045,13 @@ export default function UploadScreen({ navigation, route }) {
         }
       }
     }
-  };
+  }, [
+    activeUploadId,
+    activeUploadMode,
+    cancelMediaUpload,
+    isCancellingUpload,
+    uploadInProgress,
+  ]);
 
   const uploadStats = useMemo(() => {
     const images = selectedFiles.filter((f) => getDetectedUploadCategory(f, category) === "images").length;
@@ -889,7 +1068,7 @@ export default function UploadScreen({ navigation, route }) {
   return (
     <View style={styles.container}>
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        <UploadHeader stats={uploadStats} />
+        <UploadHeader stats={uploadStats} onBack={() => navigation.goBack()} />
         <View style={styles.statsCardRow}>
           <UploadStatsCard type="images" total={uploadStats.counts.images} uploaded={uploadFeedback?.summary?.images || 0} pending={0} />
           <UploadStatsCard type="videos" total={uploadStats.counts.videos} uploaded={uploadFeedback?.summary?.videos || 0} pending={0} />
@@ -1095,22 +1274,24 @@ export default function UploadScreen({ navigation, route }) {
       <UploadProgressModal
         visible={uploadInProgress}
         progress={uploadProgress}
-        title={activeUploadMode === "chunked" ? "Uploading large video" : "Uploading"}
+        title={machineStateToTitleWithNetwork(uploadStateMachineState)}
+
         fileName={activeUploadFileName}
         currentIndex={activeUploadIndex}
         total={activeUploadTotal}
         chunked={activeUploadMode === "chunked"}
-        cancelling={isCancellingUpload}
+        cancelling={isCancellingUpload || uploadStateMachineState === UploadStates.CANCELLED}
         speedBps={uploadSpeedBps}
         remainingSeconds={uploadRemainingSeconds}
         uploadedBytes={uploadTransferredBytes}
         totalBytes={uploadTotalBytes}
-        phase={uploadPhase}
+        phase={machinePhaseText(uploadStateMachineState)}
         currentChunk={activeUploadChunk}
         totalChunks={activeUploadChunksTotal}
         canCancel={canShowCancelUpload}
         onCancel={handleCancelUpload}
       />
+
       <UploadSuccessModal
         visible={uploadFeedback?.type === "success"}
         summary={uploadFeedback?.summary}
@@ -1144,6 +1325,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: ui.bg,
   },
+
   content: {
     paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
     paddingTop: 38,
@@ -1449,6 +1631,13 @@ const styles = StyleSheet.create({
     paddingTop: 18,
     paddingBottom: 12,
     backgroundColor: ui.bg,
+  },
+  backButton: {
+    position: "absolute",
+    top: 18,
+    left: 0,
+    padding: 8,
+    zIndex: 1,
   },
   headerTitleRow: {
     alignItems: "center",

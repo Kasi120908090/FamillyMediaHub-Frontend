@@ -430,15 +430,18 @@ export default function StackNavigator() {
           gestureEnabled: !noSwipeBackScreens.includes(route.name),
           animation: isVerticalScreen
             ? "slide_from_bottom"
-            : Platform.select({
-                ios: "slide_from_right",
-                android: "fade_from_bottom",
-                default: "slide_from_right",
-              }),
-          animationDuration: isVerticalScreen ? 240 : 220,
-          fullScreenGestureEnabled: !noSwipeBackScreens.includes(route.name),
+            : route.name === "FullScreenVideo"
+              ? "fade"
+              : Platform.select({
+                  ios: "slide_from_right",
+                  android: "slide_from_right",
+                  default: "slide_from_right",
+                }),
+          animationDuration: isVerticalScreen ? 260 : route.name === "FullScreenVideo" ? 180 : 220,
+          fullScreenGestureEnabled: Platform.OS === "ios" && !noSwipeBackScreens.includes(route.name),
           freezeOnBlur: true,
           contentStyle: { backgroundColor: "#F5F6FA" },
+          presentation: route.name === "FullScreenVideo" ? "fullScreenModal" : "card",
         };
       }}
     >

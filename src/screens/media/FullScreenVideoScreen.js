@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
+  AppState,
   View,
   StyleSheet,
   Text,
@@ -44,12 +45,14 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
   const [resumeChoice, setResumeChoice] = useState(null);
   const [progressLoading, setProgressLoading] = useState(true);
   const lastSavedAtRef = useRef(0);
+  const lastProgressRef = useRef({ currentTime: 0, duration: 0 });
   const isActive = index === currentIndex;
   const videoSource = React.useMemo(
     () => (item ? getVideoStreamSource(item, authToken) : null),
     [authToken, item]
   );
   const currentMediaId = getVideoProgressVideoKey(item);
+  const resolvedVideoKey = currentMediaId || getVideoKey(item, index);
 
   const handleZoomChange = useCallback(
     (scale) => {
@@ -75,7 +78,7 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
     loadVideoProgress(currentUser, item, { token: authToken }).then((progress) => {
       if (cancelled) return;
       console.log("[FullScreenVideoScreen] Video resume progress loaded", {
-        videoKey: getVideoKey(item, index),
+        videoKey: resolvedVideoKey,
         hasProgress: Boolean(progress),
         positionSeconds: progress?.positionSeconds,
         durationSeconds: progress?.durationSeconds,
@@ -88,11 +91,14 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
     return () => {
       cancelled = true;
     };
-  }, [authToken, currentUser, item]);
+  }, [authToken, currentUser, item, resolvedVideoKey]);
 
   const handleProgress = useCallback(
     ({ currentTime, duration }) => {
-      if (!isActive || !item || !resumeChoice) return;
+      if (!isActive || !item) return;
+
+      const progress = { currentTime, duration };
+      lastProgressRef.current = progress;
 
       const now = Date.now();
       if (now - lastSavedAtRef.current < PROGRESS_SAVE_INTERVAL_MS) return;
@@ -108,8 +114,42 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
         { token: authToken }
       );
     },
-    [authToken, currentUser, isActive, item, resumeChoice]
+    [authToken, currentUser, isActive, item]
   );
+
+  useEffect(() => {
+    return () => {
+      if (item && lastProgressRef.current && lastProgressRef.current.currentTime > 0) {
+        saveVideoProgress(
+          currentUser,
+          item,
+          {
+            positionSeconds: lastProgressRef.current.currentTime,
+            durationSeconds: lastProgressRef.current.duration,
+          },
+          { token: authToken }
+        );
+      }
+    };
+  }, [authToken, currentUser, item]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState !== "active" && item && lastProgressRef.current && lastProgressRef.current.currentTime > 0) {
+        saveVideoProgress(
+          currentUser,
+          item,
+          {
+            positionSeconds: lastProgressRef.current.currentTime,
+            durationSeconds: lastProgressRef.current.duration,
+          },
+          { token: authToken }
+        );
+      }
+    });
+
+    return () => subscription.remove?.();
+  }, [authToken, currentUser, item]);
 
   const handlePlaybackEnd = useCallback((progress = {}) => {
     if (item) {
@@ -142,6 +182,12 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
       ? savedProgress?.lastPosition ?? savedProgress?.positionSeconds ?? 0
       : 0;
 
+  // If there's no video source, this page should be completely blank.
+  // This prevents a lingering video surface from covering up an adjacent image page.
+  if (!videoSource) {
+    return null;
+  }
+
   return (
     <View style={styles.page}>
       <ZoomableMedia
@@ -151,28 +197,19 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
         panActivation="zoomed"
         onZoomChange={handleZoomChange}
       >
-        {!videoSource ? (
-          <View style={[styles.emptyState, { backgroundColor: '#fff' }]}>
-            <Text style={{ fontWeight: '700', color: '#111827' }}>Unable to resolve video URL</Text>
-            <Text style={{ marginTop: 8, color: '#6B7280', textAlign: 'center' }}>
-              The app could not determine a playable URL for this video. Verify your backend is available or try again later.
-            </Text>
-          </View>
-        ) : (
-          <VideoPlayer
-            key={`${videoSource.uri}-${resumeChoice || 'waiting'}`}
-            source={videoSource}
-            style={styles.video}
-            contentFit="contain"
-            shouldPlay={shouldPlay}
-            initialPositionSeconds={initialPositionSeconds}
-            surfaceType="textureView"
-            nativeControls={true}
-            loop={false}
-            onPlaybackProgress={handleProgress}
-            onPlaybackEnd={handlePlaybackEnd}
-          />
-        )}
+        <VideoPlayer
+          key={`${videoSource.uri}-${resumeChoice || 'waiting'}`}
+          source={videoSource}
+          style={styles.video}
+          contentFit="contain"
+          shouldPlay={shouldPlay}
+          initialPositionSeconds={initialPositionSeconds}
+          surfaceType="textureView"
+          nativeControls={true}
+          loop={false}
+          onPlaybackProgress={handleProgress}
+          onPlaybackEnd={handlePlaybackEnd}
+        />
 
         {progressLoading && isActive && videoSource ? (
           <View style={styles.resumeOverlay}>
@@ -260,7 +297,7 @@ export default function FullScreenVideoScreen({ route, navigation }) {
         url: currentVideoSource?.uri,
         message: `Check out this video: ${currentItem?.original_file_name || 'video'}`,
       });
-    } catch (e) {
+    } catch {
       Alert.alert("Error", "Could not share video");
     }
   };

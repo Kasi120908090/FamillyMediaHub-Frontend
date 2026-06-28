@@ -1,4 +1,4 @@
-﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+﻿﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   InteractionManager,
@@ -10,16 +10,16 @@ import {
   Text,
   TouchableOpacity,
   View,
-} from "react-native";
+} from 'react-native';
 import { FlashList } from "@shopify/flash-list";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
-import VideoThumbnail from "../../components/media/VideoThumbnail";
-import MediaViewer from "../../components/media/MediaViewer";
-import { Share as RNShare } from "react-native";
+import VideoThumbnail from '../../components/media/VideoThumbnail';
+import MediaViewer from '../../components/media/MediaViewer';
+import { Share as RNShare } from 'react-native';
 import {
   FadeInView,
   SearchFilterBar,
@@ -27,22 +27,22 @@ import {
   softShadow,
   ui,
 } from "../../components/media/MediaDesign";
-import { useProfile } from "../../context/ProfileContext";
-import { useTheme } from "../../context/ThemeContext";
-import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
-import { galleryService } from "../../services/gallery";
+import { useProfile } from '../../context/ProfileContext';
+import { useTheme } from '../../context/ThemeContext';
+import { SCREEN_HORIZONTAL_PADDING } from '../../theme/spacing';
+import { galleryService } from '../../services/gallery';
 
 const getVideoItemKey = (item, index) => {
   if (!item) return `video-null-${index}`;
   const stablePart =
     item?.id ??
     item?.file_path ??
-    item?.previewUri ??
     item?.stored_file_name ??
     item?.original_file_name ??
-    "video";
+    item?.uri ??
+    `video-fallback-${index}`;
 
-  return `video-${stablePart}-${index}`;
+  return `video-${stablePart}`;
 };
 
 const getVideoSectionKey = (section, index) => `video-section-${section.title}-${index}`;
@@ -958,4 +958,3 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
 });
-

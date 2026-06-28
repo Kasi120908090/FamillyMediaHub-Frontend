@@ -3,7 +3,46 @@ import * as FileSystem from "expo-file-system/legacy";
 
 const VIDEO_CACHE_DIR = `${FileSystem.cacheDirectory || ""}family-video-cache/`;
 const pendingDownloads = new Map();
+// Concurrency limiter + request timeout for remote downloads.
+const MAX_CONCURRENT_DOWNLOADS = 2;
+let activeDownloadCount = 0;
+const downloadWaitQueue = [];
+const DOWNLOAD_TIMEOUT_MS = 20_000;
+
+const enqueueDownloadSlot = async () => {
+  if (activeDownloadCount < MAX_CONCURRENT_DOWNLOADS) {
+    activeDownloadCount += 1;
+    return;
+  }
+
+  await new Promise((resolve) => downloadWaitQueue.push(resolve));
+  activeDownloadCount += 1;
+};
+
+const releaseDownloadSlot = () => {
+  activeDownloadCount = Math.max(0, activeDownloadCount - 1);
+  const next = downloadWaitQueue.shift();
+  if (next) next();
+};
+
+const withDownloadTimeout = (p) =>
+  new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Video cache download timeout")), DOWNLOAD_TIMEOUT_MS);
+    p.then(resolve).catch(reject).finally(() => clearTimeout(timer));
+  });
+// Bounded in-memory cache to avoid long-session OOM.
 const memoryCache = new Map();
+const MEMORY_CACHE_MAX_ENTRIES = 30;
+
+const touchMemoryCache = (key, value) => {
+  if (!key || !value) return;
+  if (memoryCache.has(key)) memoryCache.delete(key);
+  memoryCache.set(key, value);
+  while (memoryCache.size > MEMORY_CACHE_MAX_ENTRIES) {
+    const oldestKey = memoryCache.keys().next().value;
+    memoryCache.delete(oldestKey);
+  }
+};
 const stats = {
   hits: 0,
   misses: 0,
@@ -185,7 +224,7 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote =
 
     if (cached) {
       stats.hits += 1;
-      memoryCache.set(sourceUri, cached.fileUri);
+      touchMemoryCache(sourceUri, cached.fileUri);
       await writeMetadata(sourceUri, cached.fileInfo).catch(() => {});
       return emitMetric(
         {
@@ -205,16 +244,24 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote =
     const fileUri = getCachedVideoUri(sourceUri);
     const downloadStartedAt = now();
 
-    try {
-      const result = await FileSystem.downloadAsync(sourceUri, fileUri);
-      const downloadMs = now() - downloadStartedAt;
-      const downloadedInfo = await FileSystem.getInfoAsync(result?.uri || fileUri, { size: true });
+    await enqueueDownloadSlot();
 
+    try {
+      const downloadStartedInnerAt = now();
+      const result = await withDownloadTimeout(
+        FileSystem.downloadAsync(sourceUri, fileUri)
+      );
+      const downloadMs = now() - downloadStartedInnerAt;
+
+      // Release concurrency slot as soon as the network download completes.
+      releaseDownloadSlot();
+
+      const downloadedInfo = await FileSystem.getInfoAsync(result?.uri || fileUri, { size: true });
       if (!downloadedInfo.exists || Number(downloadedInfo.size || 0) <= 0) {
         throw new Error("Downloaded video cache file is empty.");
       }
 
-      memoryCache.set(sourceUri, result?.uri || fileUri);
+      touchMemoryCache(sourceUri, result?.uri || fileUri);
       await writeMetadata(sourceUri, downloadedInfo).catch(() => {});
 
       return emitMetric(
@@ -249,6 +296,11 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote =
     .finally(() => {
       pendingDownloads.delete(sourceUri);
     });
+
+  // Hard bound in-memory cache (avoid unbounded Map growth).
+  if (memoryCache.has(sourceUri) && memoryCache.size > MEMORY_CACHE_MAX_ENTRIES) {
+    touchMemoryCache(sourceUri, memoryCache.get(sourceUri));
+  }
 
   pendingDownloads.set(sourceUri, downloadPromise);
   return downloadPromise;

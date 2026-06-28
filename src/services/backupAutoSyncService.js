@@ -2,23 +2,55 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as MediaLibrary from "expo-media-library";
 import { backupService } from "./backupService";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
-import { ensureMediaLibraryPermissions } from "../utils/permissionHelper";
+import {
+  checkMediaLibraryPermissions,
+  ensureMediaLibraryPermissions,
+  requestMediaLibraryPermissions,
+} from "../utils/permissionHelper";
 import { resolveNullableFileSize } from "../utils/backupFileInfo";
-import { mediaFilterService } from "./media/MediaFilterService";
 import { mediaTypeResolver } from "./media/MediaTypeResolver";
 import { prepareMediaForUpload } from "../utils/mediaPreparation";
+import { createBackupLogger } from "../utils/backupLogger";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
+const LAST_PERMISSION_TYPE_KEY = "@family-media-hub/backup-autosync-last-limited-type";
 const DEFAULT_SCAN_LIMIT = 10000;
 const SCAN_PAGE_SIZE = 50;
 const HEALTH_TIMEOUT_MS = 3000;
 const STOPPED_REASON = "auto sync is disabled";
+const logger = createBackupLogger("BackupScan");
 
 export const DEFAULT_AUTO_SYNC_SETTINGS = {
   enabled: false,
   intervalMinutes: 30,
   scanLimit: DEFAULT_SCAN_LIMIT,
   mediaTypes: [],
+};
+
+const TRANSIENT_BACKUP_META_FIELDS = {
+  last_autosync_running: false,
+  last_autosync_phase: "idle",
+  last_autosync_error: "",
+  last_autosync_current_file: "",
+  last_autosync_bytes_received: 0,
+  last_autosync_total_bytes: 0,
+  last_autosync_scan_at: null,
+  last_autosync_manual_scan_at: null,
+  last_autosync_scan_count: 0,
+  last_autosync_discovered_count: 0,
+  last_autosync_enqueue_count: 0,
+  last_autosync_photo_count: 0,
+  last_autosync_photo_bytes: 0,
+  last_autosync_photo_device_count: 0,
+  last_autosync_video_count: 0,
+  last_autosync_video_bytes: 0,
+  last_autosync_video_device_count: 0,
+  last_autosync_file_count: 0,
+  last_autosync_file_bytes: 0,
+  last_autosync_scan_error: "",
+  last_autosync_skipped_count: 0,
+  last_autosync_skipped_list: [],
+  last_autosync_completed_count: 0,
 };
 
 let isRunning = false;
@@ -55,6 +87,32 @@ const createAutoBackupId = (asset, fileSize) =>
       asset.modificationTime || asset.creationTime || 0,
     ].join("|")
   )}`;
+
+const createAssetDedupKey = (asset, info, fileSize) => {
+  const explicitId = [asset?.id, info?.id, asset?.localIdentifier, info?.localIdentifier].find(Boolean);
+  const uri = [info?.localUri, info?.uri, asset?.uri, asset?.localUri].find(Boolean);
+  const filePath = [info?.filePath, asset?.filePath, info?.filepath, asset?.filepath].find(Boolean);
+  const fileName = getAssetFileName(asset, info);
+  const timestamp = asset?.modificationTime || asset?.creationTime || info?.modificationTime || info?.creationTime || 0;
+
+  if (explicitId) {
+    return `id:${String(explicitId)}`;
+  }
+
+  if (uri) {
+    return `uri:${String(uri)}`;
+  }
+
+  if (filePath) {
+    return `path:${String(filePath)}`;
+  }
+
+  if (fileName) {
+    return `name:${String(fileName)}:${String(timestamp)}:${String(fileSize || 0)}`;
+  }
+
+  return `fallback:${String(timestamp)}:${String(fileSize || 0)}`;
+};
 
 const getMimeType = (asset) => {
   if (asset.mediaType === "video") {
@@ -114,8 +172,6 @@ const getAssetMimeType = (asset, info) => {
   return getMimeType(asset);
 };
 
-const normalizeAssetMediaType = (value) => String(value || "").toLowerCase();
-
 const getExpectedAssetKind = (asset, info) => {
   const resolved = mediaTypeResolver.resolve({
     ...asset,
@@ -149,7 +205,7 @@ const getStopResult = (reason = STOPPED_REASON) => ({
   queued: [],
   scanned: 0,
   skipped: true,
-  skippedReason: STOPPED_REASON,
+  skippedReason: reason,
 });
 
 const getMediaPermission = async () => {
@@ -170,7 +226,7 @@ const getMediaPermission = async () => {
 
     throw new Error(`Media library permission denied: ${result.message}`);
   } catch (error) {
-    console.warn("[BackupScan] Permission check failed", { reason: error.message });
+    logger.warn("Permission check failed", { reason: error?.message || String(error) });
     return false;
   }
 };
@@ -232,7 +288,7 @@ const getDeviceMediaCounts = async () => {
       });
 
       counts[type] = Number(response?.totalCount || response?.assets?.length || 0);
-    } catch (error) {
+    } catch (_error) {
       counts[type] = 0;
     }
   }
@@ -275,7 +331,7 @@ const scanMediaAssets = async (settings, options = {}) => {
 
   if (scanTypes.length < 1) {
     if (selectedMediaTypes.includes("file")) {
-      console.warn("[BackupScan] Files require explicit document selection on mobile scoped storage; queued files will still upload.");
+      logger.warn("Files require explicit document selection on mobile scoped storage; queued files will still upload.");
     }
 
     return {
@@ -286,7 +342,9 @@ const scanMediaAssets = async (settings, options = {}) => {
     };
   }
 
-  console.log("[BackupScan] Scan started", { types: scanTypes.join(","), pageSize: SCAN_PAGE_SIZE });
+  if (__DEV__) {
+    logger.info("Scan started", { types: scanTypes.join(","), pageSize: SCAN_PAGE_SIZE });
+  }
 
   const limit = Math.max(1, Number(settings.scanLimit || DEFAULT_SCAN_LIMIT));
   const discovered = [];
@@ -320,7 +378,9 @@ const scanMediaAssets = async (settings, options = {}) => {
         for (const asset of pageAssets) {
           if (lastScanAtTimestamp > 0 && asset.modificationTime < lastScanAtTimestamp) {
             reachedLastScan = true;
-            console.log("[BackupScan] Reached previous scan boundary", { type: scanType });
+            if (__DEV__) {
+              logger.info("Reached previous scan boundary", { type: scanType });
+            }
             break;
           }
           discovered.push({ ...asset, expectedBackupType: scanType });
@@ -332,16 +392,21 @@ const scanMediaAssets = async (settings, options = {}) => {
 
         after = response.endCursor;
       } catch (error) {
-        console.warn("[BackupScan] Scan page failed", { type: scanType, reason: error?.message });
+        logger.warn("Scan page failed", { type: scanType, reason: error?.message || String(error) });
         break;
       }
     }
   }
 
-  console.log("[BackupScan] Discovery completed", { discovered: discovered.length });
+  if (__DEV__) {
+    logger.info("Discovery completed", { discovered: discovered.length });
+  }
 
   const assets = [];
   const skipped = [];
+  const seenAssetKeys = new Set();
+  let missingSizeWarningIssued = false;
+  let processingFailureCount = 0;
 
   for (const asset of discovered) {
     if (!(await isAutoSyncEnabled(settings))) {
@@ -358,7 +423,7 @@ const scanMediaAssets = async (settings, options = {}) => {
           info = await MediaLibrary.getAssetInfoAsync(asset);
         }
       } catch (infoError) {
-        console.warn("[BackupScan] Detailed asset info unavailable", { reason: infoError?.message });
+        logger.warn("Detailed asset info unavailable", { reason: infoError?.message || String(infoError) });
       }
 
       const uri = info?.localUri || info?.uri || asset.uri;
@@ -375,9 +440,16 @@ const scanMediaAssets = async (settings, options = {}) => {
 
       const fileSize = await getFileSize(uri, info?.fileSize ?? asset.fileSize ?? info?.size ?? null);
 
-      if (fileSize === null) {
-        console.warn("[BackupScan] Asset size unavailable; queuing with unknown size", { type: asset.expectedBackupType });
+      if (fileSize === null && !missingSizeWarningIssued) {
+        logger.warn("Asset size unavailable; queueing with unknown size", { type: asset.expectedBackupType });
+        missingSizeWarningIssued = true;
       }
+
+      const dedupKey = createAssetDedupKey(asset, info, fileSize);
+      if (seenAssetKeys.has(dedupKey)) {
+        continue;
+      }
+      seenAssetKeys.add(dedupKey);
 
       const preparedAsset = await prepareMediaForUpload(
         {
@@ -401,15 +473,22 @@ const scanMediaAssets = async (settings, options = {}) => {
 
       assets.push({
         ...preparedAsset,
-        id: createAutoBackupId(asset, fileSize),
+        id: asset.id || info?.id || asset.localIdentifier || info?.localIdentifier || createAutoBackupId(asset, fileSize),
         mediaType: asset.expectedBackupType || preparedAsset.kind || asset.mediaType,
       });
     } catch (error) {
-      console.warn("[BackupScan] Asset processing failed", { reason: error?.message });
+      processingFailureCount += 1;
+      if (processingFailureCount <= 3) {
+        logger.warn("Asset processing failed", { reason: error?.message || String(error) });
+      } else if (processingFailureCount === 4) {
+        logger.warn("Additional asset processing failures were suppressed", { suppressed: discovered.length - processingFailureCount + 1 });
+      }
     }
   }
 
-  console.log("[BackupScan] Scan batch ready", { accepted: assets.length, discovered: discovered.length });
+  if (__DEV__) {
+    logger.info("Scan batch ready", { accepted: assets.length, discovered: discovered.length });
+  }
   return { assets, discoveredCount: discovered.length, skipped, deviceCounts };
 };
 
@@ -427,19 +506,14 @@ const withTimeoutSignal = (timeoutMs) => {
   };
 };
 
-const getQueuedIds = async () => {
-  const items = await backupQueueStore.getAll();
-  const activeStatuses = [
-    BACKUP_QUEUE_STATUS.PENDING,
-    BACKUP_QUEUE_STATUS.UPLOADING,
-    BACKUP_QUEUE_STATUS.COMPLETE,
-  ];
+export const resetTransientBackupSessionState = async () => {
+  await backupQueueMetaStore.merge(TRANSIENT_BACKUP_META_FIELDS);
 
-  return new Set(
-    items
-      .filter((item) => activeStatuses.includes(item.status))
-      .map((item) => item.id)
-  );
+  try {
+    await AsyncStorage.removeItem("@family-media-hub/backup-scanner-cursors");
+  } catch (error) {
+    console.warn("[BackupScan] Failed to clear scan cursor state", error?.message || error);
+  }
 };
 
 const getAssetTypeStats = (assets) => {
@@ -869,25 +943,112 @@ export const backupAutoSyncService = {
   },
 
   getPermissionStatus: async () => {
-    const result = await ensureMediaLibraryPermissions();
+    const result = await checkMediaLibraryPermissions();
     return {
       granted: result.granted,
       alreadyGranted: result.alreadyGranted,
       permanent: result.permanent,
       message: result.message,
       accessPrivileges: result.accessPrivileges,
+      hasFullAccess: result.hasFullAccess,
+      canAskAgain: result.canAskAgain,
     };
   },
 
   requestPermission: async () => {
-    const result = await ensureMediaLibraryPermissions();
+    const result = await requestMediaLibraryPermissions();
     return {
       granted: result.granted,
       alreadyGranted: result.alreadyGranted,
       permanent: result.permanent,
       message: result.message,
       accessPrivileges: result.accessPrivileges,
+      hasFullAccess: result.hasFullAccess,
+      canAskAgain: result.canAskAgain,
     };
+  },
+
+  getLastLimitedPermissionType: async () => {
+    try {
+      const value = await AsyncStorage.getItem(LAST_PERMISSION_TYPE_KEY);
+      return value || null;
+    } catch {
+      return null;
+    }
+  },
+
+  setLastLimitedPermissionType: async (type) => {
+    try {
+      const value = type ? String(type) : "";
+      if (!value) {
+        await AsyncStorage.removeItem(LAST_PERMISSION_TYPE_KEY);
+        return;
+      }
+      await AsyncStorage.setItem(LAST_PERMISSION_TYPE_KEY, value);
+    } catch {
+      // no-op
+    }
+  },
+
+  ensureMediaTypePermission: async ({ type, shouldRequestIfLimited } = {}) => {
+    const mediaType = type === "photo" ? "photo" : type === "video" ? "video" : null;
+    if (!mediaType) {
+      return { granted: false, permanent: false, message: "Unsupported media type" };
+    }
+
+    // Determine current permission state
+    const current = await checkMediaLibraryPermissions();
+
+    // If full access, we can proceed without prompting again
+    const hasFull = Boolean(current?.granted || current?.status === "granted" || current?.accessPrivileges === "all");
+    if (hasFull) {
+      await backupAutoSyncService.setLastLimitedPermissionType(null);
+      return { ...current, granted: true, required: false, reason: "full-access" };
+    }
+
+    // Limited access is readable; we only re-prompt when the requested type differs from last limited type.
+    const accessPrivileges = current?.accessPrivileges;
+    const hasReadable = Boolean(current?.granted || accessPrivileges === "limited");
+    if (!hasReadable) {
+      // Ask for permission if possible
+      if (shouldRequestIfLimited && current?.canAskAgain !== false) {
+        const requested = await requestMediaLibraryPermissions();
+        if (requested?.granted || requested?.accessPrivileges === "limited") {
+          if (requested?.accessPrivileges === "limited") {
+            await backupAutoSyncService.setLastLimitedPermissionType(mediaType);
+          }
+          return { ...requested, granted: true, required: true, reason: "requested" };
+        }
+        return { ...requested, granted: false, required: true, reason: "denied" };
+      }
+      return { ...current, granted: false, required: true, reason: "not-granted" };
+    }
+
+    // If we got limited for one type and now user wants the other type, force a re-request.
+    const lastLimitedType = await backupAutoSyncService.getLastLimitedPermissionType();
+    const needsRePrompt = shouldRequestIfLimited && accessPrivileges === "limited" && lastLimitedType && lastLimitedType !== mediaType;
+    if (!needsRePrompt) {
+      // persist last limited type if limited
+      if (accessPrivileges === "limited") {
+        await backupAutoSyncService.setLastLimitedPermissionType(lastLimitedType || mediaType);
+      }
+      return { ...current, granted: true, required: false, reason: "readable" };
+    }
+
+    // Re-prompt
+    if (current?.canAskAgain === false) {
+      return { ...current, granted: true, required: true, reason: "limited-type-mismatch" };
+    }
+
+    const requested = await requestMediaLibraryPermissions();
+    if (requested?.accessPrivileges === "limited" || requested?.granted) {
+      if (requested?.accessPrivileges === "limited") {
+        await backupAutoSyncService.setLastLimitedPermissionType(mediaType);
+      }
+      return { ...requested, granted: true, required: true, reason: "reprompted" };
+    }
+
+    return { ...requested, granted: false, required: true, reason: "denied" };
   },
 
   getDiagnostics: async () => {

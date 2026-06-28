@@ -213,12 +213,16 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
     });
   }, []);
 
-  const enterSelectionMode = useCallback((id) => {
-    setIsSelectionMode(true);
-    setSelectedIds(new Set([id]));
-  }, []);
+  const enterSelectionMode = useCallback(
+    (id) => {
+      setIsSelectionMode(true);
+      setSelectedIds(new Set([id]));
+    },
+    [] // This function has no dependencies on component state/props
+  );
 
-  const toggleSelection = useCallback((id) => {
+  const toggleSelection = useCallback(
+    (id) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
@@ -232,7 +236,9 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       }
       return next;
     });
-  }, []);
+    },
+    [] // This function only uses the setter from useState, which is stable
+  );
 
   const onRefresh = useCallback(async () => {
     setIsRefreshing(true);
@@ -438,6 +444,8 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
     const items = [];
 
     groupedMedia.forEach((group) => {
+      // The imageItemIndexMap is stable as long as imageItems is stable.
+      // We can compute the index inside the loop instead of making the whole memo depend on it.
       items.push({
         type: "header",
         key: `group-header-${group.title}`,
@@ -447,13 +455,15 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       });
 
       for (let rowIndex = 0; rowIndex < group.items.length; rowIndex += GRID_COLUMNS) {
-        const rowItems = group.items.slice(rowIndex, rowIndex + GRID_COLUMNS).map((mediaItem) => ({
-          mediaItem,
-          imageIndex:
-            getNormalizedCategory(mediaItem) === "images"
-              ? imageItemIndexMap.identityMap.get(getMediaItemIdentity(mediaItem))
-              : undefined,
-        }));
+        const rowItems = group.items
+          .slice(rowIndex, rowIndex + GRID_COLUMNS)
+          .map((mediaItem) => ({
+            mediaItem,
+            imageIndex:
+              getNormalizedCategory(mediaItem) === "images"
+                ? imageItemIndexMap.identityMap.get(getMediaItemIdentity(mediaItem))
+                : undefined,
+          }));
 
         items.push({
           type: "mediaRow",
@@ -464,7 +474,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
     });
 
     return items;
-  }, [groupedMedia, imageItemIndexMap]);
+  }, [groupedMedia, imageItemIndexMap.identityMap]);
 
   const openViewer = useCallback(
     (item) => {
@@ -492,17 +502,14 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
     [galleryViewerItems]
   );
 
-  const handleMediaPress = useCallback(
-    (item, selectedIndex) => {
+  const handleMediaPress = useCallback((item, selectedIndex) => {
       const category = getNormalizedCategory(item);
       if (category === "images" || category === "videos") {
         openViewer(item);
       } else {
         navigation.setParams({ mediaTab: "Files" });
       }
-    },
-    [navigation, openViewer]
-  );
+  }, [navigation, openViewer]);
 
   const renderGalleryItem = useCallback(
     ({ item }) => {
@@ -531,6 +538,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
             const isFile = category === "files";
             const fileName = mediaItem.original_file_name || mediaItem.stored_file_name || "Document";
             const itemId = getMediaItemIdentity(mediaItem);
+            const mediaUri = getMediaUri(mediaItem);
             const isSelected = selectedIds.has(itemId);
 
             return (
@@ -584,12 +592,19 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
                   </>
                 ) : (
                   <View style={styles.mediaTileContent}>
-                    {category === "images" && (
+                    {category === "images" && mediaUri ? (
                       <CachedImage source={getAuthenticatedMediaSource(mediaItem)} style={styles.mediaPreview} />
-                    )}
-                    {category === "videos" && (
+                    ) : category === "videos" && mediaUri ? (
                       <View style={styles.mediaPreview}>
                         <VideoThumbnail item={mediaItem} style={styles.mediaPreview} small showDuration />
+                      </View>
+                    ) : (
+                      <View style={[styles.mediaPreview, styles.mediaFallback]}>
+                        <Ionicons
+                          name={category === "images" ? "image-outline" : "videocam-off-outline"}
+                          size={moderateScale(24)}
+                          color={theme.subText}
+                        />
                       </View>
                     )}
                     {category === "images" ? (
@@ -610,7 +625,16 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         </View>
       );
     },
-    [getAuthenticatedMediaSource, handleMediaPress, mediaTileSize, theme, isSelectionMode, selectedIds, toggleSelection, enterSelectionMode]
+    [
+      getAuthenticatedMediaSource,
+      handleMediaPress,
+      mediaTileSize,
+      theme,
+      isSelectionMode,
+      selectedIds,
+      toggleSelection,
+      enterSelectionMode,
+    ]
   );
 
   const getGalleryListKey = useCallback((item) => item.key, []);

@@ -2,6 +2,7 @@
 import { AppState, Pressable, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { VideoView, useVideoPlayer } from "expo-video";
+import { logDiagnostics, probeVideoStream } from "../../utils/diagnostics";
 import { getVideoSource } from "../../utils/media";
 
 const formatPlaybackTime = (seconds) => {
@@ -43,6 +44,9 @@ export default function VideoPlayer({
   const bufferingMsRef = useRef(0);
   const initialSeekAppliedRef = useRef(false);
   const playbackEndEmittedRef = useRef(false);
+  const playbackRequestedRef = useRef(false);
+  const retryAttemptsRef = useRef(0);
+  const retryTimerRef = useRef(null);
   const hideControlsTimerRef = useRef(null);
   const lastProgressRef = useRef({ currentTime: 0, duration: 0 });
   const shouldPlayRef = useRef(shouldPlay);
@@ -57,7 +61,9 @@ export default function VideoPlayer({
       minBufferForPlayback: 1,
       waitsToMinimizeStalling: false,
     };
-    videoPlayer.timeUpdateEventInterval = 1;
+    // Throttle UI churn: lower JS re-render frequency significantly.
+    // (Exact semantics depend on expo-video; 0.5s is a safe production compromise.)
+    videoPlayer.timeUpdateEventInterval = 0.5;
   });
 
   const [errorMessage, setErrorMessage] = useState("");
@@ -75,47 +81,22 @@ export default function VideoPlayer({
       return undefined;
     }
 
-    let cancelled = false;
     const headers = videoSource.headers || {};
-
-    console.log("[VIDEO_URL]", videoSource.uri);
-    console.log("[PLAYER_SOURCE_SET]", {
+    logDiagnostics("player_source_set", {
       uri: videoSource.uri,
       contentType: videoSource.contentType,
-      hasHeaders: Boolean(Object.keys(headers).length),
+      hasAuthorization: Boolean(headers.Authorization),
+      headers,
     });
+    probeVideoStream(videoSource);
 
-    fetch(videoSource.uri, {
-      method: "GET",
-      headers: {
-        ...headers,
-        Range: "bytes=0-1",
-      },
-    })
-      .then((response) => {
-        if (cancelled) return;
-        console.log("[RANGE_HEADERS]", {
-          status: response.status,
-          acceptRanges: response.headers.get("accept-ranges"),
-          contentRange: response.headers.get("content-range"),
-          contentLength: response.headers.get("content-length"),
-          contentType: response.headers.get("content-type"),
-        });
-      })
-      .catch((error) => {
-        if (!cancelled) {
-          console.log("[RANGE_HEADERS]", { error: error?.message || String(error) });
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [videoSource?.contentType, videoSource?.headers, videoSource?.uri]);
+    return undefined;
+  }, [videoSource]);
 
   useEffect(() => {
     return () => {
       try {
+        clearTimeout(retryTimerRef.current);
         player.pause();
       } catch {
         // Ignore player teardown races.
@@ -127,6 +108,9 @@ export default function VideoPlayer({
   useEffect(() => {
     initialSeekAppliedRef.current = false;
     playbackEndEmittedRef.current = false;
+    playbackRequestedRef.current = false;
+    retryAttemptsRef.current = 0;
+    clearTimeout(retryTimerRef.current);
     lastProgressRef.current = { currentTime: 0, duration: 0 };
     setCurrentTime(0);
     setDuration(0);
@@ -164,13 +148,17 @@ export default function VideoPlayer({
 
       try {
         applyInitialSeek();
-        player.play();
+        if (!playbackRequestedRef.current && !player.playing) {
+          playbackRequestedRef.current = true;
+          player.play();
+        }
       } catch (error) {
         console.log("[VideoPlayer] Initial play() error:", error?.message);
       }
       return undefined;
     }
 
+    playbackRequestedRef.current = false;
     player.pause();
     return undefined;
   }, [applyInitialSeek, loop, muted, player, shouldPlay, videoSource]);
@@ -187,14 +175,33 @@ export default function VideoPlayer({
 
     const timeSubscription = player.addListener?.("timeUpdate", ({ currentTime: nextCurrentTime }) => {
       const nextDuration = Number(player.duration || 0);
+      const nextTime = Number(nextCurrentTime || 0);
       const nextProgress = {
-        currentTime: Number(nextCurrentTime || 0),
+        currentTime: nextTime,
         duration: nextDuration,
       };
       lastProgressRef.current = nextProgress;
-      setCurrentTime(nextProgress.currentTime);
-      setDuration(nextDuration);
+
+      // Avoid setState storms: throttle React updates to the UI layer.
+      // Still report progress to parent at the same rate (caller can also throttle).
       onPlaybackProgress?.(nextProgress);
+
+      const now = Date.now();
+      // 250ms max UI update rate
+      if (!lastProgressRef.current.__lastUiUpdateAt) {
+        lastProgressRef.current.__lastUiUpdateAt = 0;
+      }
+      if (now - lastProgressRef.current.__lastUiUpdateAt >= 250) {
+        lastProgressRef.current.__lastUiUpdateAt = now;
+        setCurrentTime(nextProgress.currentTime);
+        setDuration(nextDuration);
+        onPlaybackMetric?.({
+          type: "timeUpdate",
+          bufferedPosition: Number(player.bufferedPosition || 0),
+          currentTime: nextProgress.currentTime,
+          duration: nextDuration,
+        });
+      }
 
       if (
         !playbackEndEmittedRef.current &&
@@ -209,7 +216,8 @@ export default function VideoPlayer({
 
     const statusSubscription = player.addListener?.("statusChange", ({ status, error }) => {
       if (status === "readyToPlay") {
-        console.log("[PLAYER_READY]", { duration: player.duration });
+        retryAttemptsRef.current = 0;
+        logDiagnostics("player_ready", { duration: player.duration });
         applyInitialSeek();
         if (bufferingStartedAtRef.current) {
           bufferingMsRef.current += Date.now() - bufferingStartedAtRef.current;
@@ -220,7 +228,8 @@ export default function VideoPlayer({
           bufferingMs: bufferingMsRef.current,
           startupMs: playbackStartedAtRef.current ? Date.now() - playbackStartedAtRef.current : 0,
         });
-        if (shouldPlayRef.current) {
+        if (shouldPlayRef.current && !playbackRequestedRef.current && !player.playing) {
+          playbackRequestedRef.current = true;
           player.play();
         }
       }
@@ -230,18 +239,61 @@ export default function VideoPlayer({
       }
 
       if (status === "error") {
-        console.log("[PLAYER_ERROR]", error?.message || error);
+        logDiagnostics("player_error", {
+          error: error?.message || String(error),
+          uri: videoSource?.uri,
+          hasAuthorization: Boolean(videoSource?.headers?.Authorization),
+          retryAttempts: retryAttemptsRef.current,
+        });
+        const canRetry =
+          retryAttemptsRef.current < 2 &&
+          Boolean(videoSource?.uri) &&
+          typeof player.replaceAsync === "function";
+        if (canRetry) {
+          retryAttemptsRef.current += 1;
+          const delayMs = retryAttemptsRef.current * 800;
+          setErrorMessage("Reconnecting video...");
+          clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = setTimeout(() => {
+            player.replaceAsync?.(videoSource)
+              ?.then(() => {
+                if (shouldPlayRef.current) {
+                  playbackRequestedRef.current = false;
+                  player.play();
+                }
+              })
+              ?.catch((retryError) => {
+                logDiagnostics("player_retry_failed", {
+                  error: retryError?.message || String(retryError),
+                  uri: videoSource?.uri,
+                  retryAttempts: retryAttemptsRef.current,
+                });
+                setErrorMessage(retryError?.message || error?.message || "Unable to play this video.");
+              });
+          }, delayMs);
+          return;
+        }
+
         setErrorMessage(error?.message || "Unable to play this video.");
       }
     });
 
     return () => {
       onPlaybackProgress?.(lastProgressRef.current);
+      clearTimeout(retryTimerRef.current);
       playingSubscription?.remove?.();
       timeSubscription?.remove?.();
       statusSubscription?.remove?.();
     };
-  }, [applyInitialSeek, onPlaybackEnd, onPlaybackMetric, onPlaybackProgress, player]);
+  }, [
+    applyInitialSeek,
+    onPlaybackEnd,
+    onPlaybackMetric,
+    onPlaybackProgress,
+    player,
+    videoSource?.headers?.Authorization,
+    videoSource?.uri,
+  ]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {

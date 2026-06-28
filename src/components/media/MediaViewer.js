@@ -1,4 +1,4 @@
-﻿import React, {
+import React, {
   memo,
   useCallback,
   useEffect,
@@ -42,6 +42,8 @@ import {
   shouldOfferResume,
 } from "../../utils/videoProgress";
 import { ContinueWatchingModal } from "../modals";
+
+
 
 const PROGRESS_SAVE_INTERVAL_MS = 5000;
 
@@ -225,7 +227,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
 
   const persistProgress = useCallback(
     (progress = lastProgressRef.current) => {
-      if (type !== "video" || !item || !resumeChoice) return;
+      if (type !== "video" || !item) return;
       const currentTime = Number(progress?.currentTime || 0);
       const duration = Number(progress?.duration || 0);
       if (currentTime <= 0) return;
@@ -239,7 +241,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
         { token: authToken }
       );
     },
-    [authToken, item, progressOwner, resumeChoice, type]
+    [authToken, item, progressOwner, type]
   );
 
   useEffect(() => {
@@ -274,7 +276,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
       cancelled = true;
       persistProgress();
     };
-  }, [authToken, itemId, type]);
+  }, [authToken, item, itemId, persistProgress, progressOwner, type]);
 
   useEffect(() => {
     if (type !== "video") return undefined;
@@ -291,14 +293,14 @@ const MediaViewerPage = memo(function MediaViewerPage({
   const handlePlaybackProgress = useCallback(
     (progress) => {
       lastProgressRef.current = progress;
-      if (!isActiveVideo || !resumeChoice) return;
+      if (!isActiveVideo) return;
 
       const now = Date.now();
       if (now - lastSavedAtRef.current < PROGRESS_SAVE_INTERVAL_MS) return;
       lastSavedAtRef.current = now;
       persistProgress(progress);
     },
-    [isActiveVideo, persistProgress, resumeChoice]
+    [isActiveVideo, persistProgress]
   );
 
   const handlePlaybackEnd = useCallback((progress = {}) => {
@@ -327,7 +329,6 @@ const MediaViewerPage = memo(function MediaViewerPage({
   const showResumePrompt =
     type === "video" &&
     isActiveVideo &&
-    Boolean(currentMediaId) &&
     Boolean(savedProgress && !resumeChoice && !progressLoading) &&
     shouldOfferResume(savedProgress, currentMediaId);
   const shouldPlayVideo = isActiveVideo && Boolean(resumeChoice) && !progressLoading;
@@ -343,7 +344,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
     [authToken, getItemUri, item, type]
   );
 
-  if (type === "video") {
+  if (type === "video" && isActiveVideo) {
     return (
       <View style={[styles.page, { width, height }]}>
         <TouchableOpacity
@@ -351,19 +352,25 @@ const MediaViewerPage = memo(function MediaViewerPage({
           activeOpacity={1}
           onPress={showResumePrompt ? undefined : onSingleTap}
         >
-          <VideoPlayer
-            source={videoSource}
-            style={styles.video}
-            contentFit="contain"
-            nativeControls
-            shouldPlay={shouldPlayVideo}
-            initialPositionSeconds={initialPositionSeconds}
-            surfaceType="textureView"
-            posterSource={getVideoThumbnailSource(item, authToken)}
-            onPlaybackProgress={handlePlaybackProgress}
-            onPlaybackEnd={handlePlaybackEnd}
-            onControlsInteraction={onVideoInteraction}
-          />
+          {/* Only render the VideoPlayer if it's the active video to prevent lingering surfaces */}
+          {isActiveVideo ? (
+            <VideoPlayer
+              key={`${getMediaViewerItemId(item, index)}-${initialPositionSeconds}-${String(shouldPlayVideo)}`}
+              source={videoSource}
+              style={styles.video}
+              contentFit="contain"
+              nativeControls
+              shouldPlay={shouldPlayVideo}
+              initialPositionSeconds={initialPositionSeconds}
+              surfaceType="textureView"
+              posterSource={getVideoThumbnailSource(item, authToken)}
+              onPlaybackProgress={handlePlaybackProgress}
+              onPlaybackEnd={handlePlaybackEnd}
+              onControlsInteraction={onVideoInteraction}
+            />
+          ) : (
+            <CachedImage source={getVideoThumbnailSource(item, authToken)} style={styles.image} contentFit="contain" />
+          )}
         </TouchableOpacity>
         <ContinueWatchingModal
           visible={showResumePrompt}
@@ -375,6 +382,21 @@ const MediaViewerPage = memo(function MediaViewerPage({
           onStartOver={handlePlayFromBeginning}
           onClose={handlePlayFromBeginning}
         />
+      </View>
+    );
+  }
+
+  // For non-active video pages, render a simple thumbnail to avoid mounting the heavy VideoPlayer.
+  if (type === "video" && !isActiveVideo) {
+    return (
+      <View style={[styles.page, { width, height }]}>
+        <View style={styles.pageContent} onTouchEnd={onSingleTap}>
+          <CachedImage
+            source={getVideoThumbnailSource(item, authToken)}
+            style={[styles.image, { width, height }]}
+            contentFit="contain"
+          />
+        </View>
       </View>
     );
   }
@@ -423,6 +445,7 @@ export default function MediaViewer({
   const [controlsVisible, setControlsVisible] = useState(true);
   const [zoomedItemId, setZoomedItemId] = useState(null);
 
+
   const { items, safeInitialIndex } = useMediaViewerData({
     mediaItems,
     images,
@@ -434,7 +457,6 @@ export default function MediaViewer({
     getItemLayout,
     handleMomentumScrollEnd,
     handleScrollToIndexFailed,
-    setCurrentIndex,
   } = useMediaNavigation({
     items,
     initialIndex: safeInitialIndex,
@@ -502,11 +524,83 @@ export default function MediaViewer({
     setZoomedItemId(null);
   }, [currentIndex]);
 
+  const prefetchGenerationRef = useRef(0);
+  const prefetchInFlightKeysRef = useRef(new Set());
+  const prefetchQueueRef = useRef([]);
+  const prefetchActiveCountRef = useRef(0);
+  const PREFETCH_CONCURRENCY = 2;
+  const PREFETCH_BATCH_SIZE = 4;
+
   useEffect(() => {
-    if (visible && items.length > 0) {
-      const nearItems = items.slice(Math.max(currentIndex - 1, 0), currentIndex + 3);
-      prefetchMedia(nearItems, authToken);
+    if (!visible) {
+      // Cancel obsolete prefetch work by bumping generation; ignore queued work.
+      prefetchGenerationRef.current += 1;
+      prefetchInFlightKeysRef.current.clear();
+      prefetchQueueRef.current = [];
+      prefetchActiveCountRef.current = 0;
+      return;
     }
+
+    if (!items.length) {
+      return;
+    }
+
+    // Bump generation so queued work from previous indices becomes obsolete.
+    prefetchGenerationRef.current += 1;
+    const generation = prefetchGenerationRef.current;
+
+    const nearItems = items.slice(Math.max(currentIndex - 1, 0), currentIndex + 3);
+    if (!nearItems.length) return;
+
+    // Budget: only enqueue the most relevant subset.
+    const toPrefetch = nearItems.slice(0, PREFETCH_BATCH_SIZE);
+
+    const itemKeys = toPrefetch.map((it, idx) => `${getMediaViewerItemId(it, idx + currentIndex - 1)}::${getMediaViewerType(it)}`);
+
+    // Prevent duplicate prefetch requests.
+    const newKeys = [];
+    for (let i = 0; i < toPrefetch.length; i += 1) {
+      const k = itemKeys[i];
+      if (prefetchInFlightKeysRef.current.has(k)) continue;
+      prefetchInFlightKeysRef.current.add(k);
+      newKeys.push(k);
+      prefetchQueueRef.current.push({ item: toPrefetch[i], key: k });
+    }
+
+    const runQueue = () => {
+      if (!visible) return;
+      if (prefetchGenerationRef.current !== generation) {
+        // Obsolete.
+        return;
+      }
+
+      while (
+        prefetchActiveCountRef.current < PREFETCH_CONCURRENCY &&
+        prefetchQueueRef.current.length > 0
+      ) {
+        const next = prefetchQueueRef.current.shift();
+        if (!next) break;
+
+        prefetchActiveCountRef.current += 1;
+        // prefetchMedia performs Image.prefetch (lightweight) for URIs.
+        // Keep behavior identical but prevent storms via budgeting+dedupe.
+        Promise.resolve()
+          .then(() => prefetchMedia([next.item], authToken))
+          .catch(() => {})
+          .finally(() => {
+            prefetchActiveCountRef.current = Math.max(0, prefetchActiveCountRef.current - 1);
+            // allow future prefetch for same key after it finishes
+            prefetchInFlightKeysRef.current.delete(next.key);
+            runQueue();
+          });
+      }
+    };
+
+    runQueue();
+    return () => {
+      // Obsolete on index change.
+      prefetchGenerationRef.current += 1;
+    };
   }, [authToken, currentIndex, items, visible]);
 
   const resetAutoHide = useCallback(() => {
@@ -591,6 +685,7 @@ export default function MediaViewer({
   }, [resetAutoHide]);
 
   const renderItem = useCallback(
+
     ({ item, index }) => (
       <MediaViewerPage
         item={item}
@@ -614,6 +709,7 @@ export default function MediaViewer({
       authToken,
       getItemSource,
       getItemUri,
+      getItemTitle,
       handleClose,
       handleVideoInteraction,
       handleZoomChange,
@@ -625,7 +721,11 @@ export default function MediaViewer({
   );
 
   const keyExtractor = useCallback(
-    (item, index) => `${sourceType}-${getMediaViewerItemId(item, index)}`,
+    (item, index) => {
+      const id = getMediaViewerItemId(item, index);
+      const type = getMediaViewerType(item);
+      return `${sourceType}-${type}-${id}-${index}`;
+    },
     [sourceType]
   );
 
@@ -658,7 +758,7 @@ export default function MediaViewer({
           initialNumToRender={1}
           maxToRenderPerBatch={2}
           removeClippedSubviews={Platform.OS !== "ios"}
-          extraData={`${activeVideoId}-${zoomedItemId}-${width}-${height}`}
+          extraData={`${activeVideoId}-${zoomedItemId}`}
         />
 
         <Animated.View
@@ -694,14 +794,14 @@ export default function MediaViewer({
                 <Ionicons name="share-social-outline" size={18} color="#fff" />
                 <Text style={styles.menuText}>Share</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.menuItem} onPress={() => Alert.alert("Info", "Details will be available soon.")}>
-                <Ionicons name="information-circle-outline" size={18} color="#fff" />
-                <Text style={styles.menuText}>Info</Text>
-              </TouchableOpacity>
-              <TouchableOpacity style={styles.menuItem} onPress={() => Alert.alert("Favorite", "Favorite will be available soon.")}>
+              <TouchableOpacity
+                style={styles.menuItem}
+                onPress={() => Alert.alert("Favorite", "Favorite will be available soon.")}
+              >
                 <Ionicons name="heart-outline" size={18} color="#fff" />
                 <Text style={styles.menuText}>Favorite</Text>
               </TouchableOpacity>
+
               {onDelete ? (
                 <TouchableOpacity style={styles.menuItem} onPress={handleDelete}>
                   <Ionicons name="trash-outline" size={18} color="#FCA5A5" />
@@ -716,7 +816,11 @@ export default function MediaViewer({
           pointerEvents={controlsVisible ? "auto" : "none"}
           style={[styles.bottomOverlay, { paddingBottom: Math.max(insets.bottom, 16), opacity: controlsOpacity }]}
         >
+
           <TouchableOpacity style={styles.actionButton} onPress={handleShare}>
+
+
+
             <Ionicons name="share-social-outline" size={26} color="#fff" />
             <Text style={styles.actionLabel}>Share</Text>
           </TouchableOpacity>
@@ -754,6 +858,7 @@ export default function MediaViewer({
 }
 
 const styles = StyleSheet.create({
+
   container: {
     flex: 1,
     backgroundColor: "#000",

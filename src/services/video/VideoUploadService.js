@@ -4,10 +4,9 @@ import { Sha256, sha256Bytes } from "../../utils/sha256";
 import { prepareMediaForUpload } from "../../utils/mediaPreparation";
 import {
   CHUNK_SIZE_NORMAL,
-  createFileBlob,
+  createFileChunk,
   getUploadSpeed,
   shouldEmitProgress,
-  sliceBlob,
 } from "../upload/chunkUploadUtils";
 
 const LARGE_VIDEO_LIMIT = 200 * 1024 * 1024;
@@ -79,6 +78,22 @@ const prepareUploadPayload = async (payload) => {
   };
 };
 
+const getChunkUploadStatus = async (uploadId, token, signal) => {
+  try {
+    return await apiRequest(ENDPOINTS.media.uploadStatus(uploadId), {
+      method: "GET",
+      token,
+      signal,
+    });
+  } catch (error) {
+    if (error?.status === 404) {
+      return null;
+    }
+
+    throw error;
+  }
+};
+
 const uploadChunkedVideo = async (payload, token, options = {}) => {
   const fileSize = Number(payload.file.size || 0);
 
@@ -86,13 +101,12 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     throw new Error("Unable to read video size. Choose the video again and retry.");
   }
 
-  const chunkSize = options.chunkSize || VIDEO_CHUNK_SIZE;
-  const totalChunks = Math.ceil(fileSize / chunkSize);
+  const fallbackChunkSize = options.chunkSize || VIDEO_CHUNK_SIZE;
   const initBody = {
     filename: payload.file.name,
     file_size: fileSize,
-    total_chunks: totalChunks,
-    chunk_size: chunkSize,
+    total_chunks: Math.ceil(fileSize / fallbackChunkSize),
+    chunk_size: fallbackChunkSize,
     content_type: payload.file.type || "video/mp4",
   };
 
@@ -111,9 +125,11 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     throw new Error("The server did not return an upload id for this video.");
   }
 
+  const effectiveChunkSize = Number(initResponse?.chunk_size_bytes || fallbackChunkSize) || fallbackChunkSize;
+  const totalChunks = Math.max(1, Number(initResponse?.total_chunks || Math.ceil(fileSize / effectiveChunkSize)) || 1);
+
   options.onUploadStart?.({ uploadId, mode: "chunked", totalChunks });
 
-  const fileBlob = await createFileBlob(payload.file.uri);
   const finalChecksum = new Sha256();
   let uploadedBytes = 0;
   let completedChunks = 0;
@@ -135,75 +151,211 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     uploadSpeedBps: 0,
   });
 
-  while (uploadedBytes < fileSize) {
-    if (options.signal?.aborted) {
-      const abortError = new Error("Upload cancelled");
-      abortError.name = "AbortError";
-      throw abortError;
-    }
+  const statusOnStart = await getChunkUploadStatus(uploadId, token, options.signal);
+  if (statusOnStart?.received_chunks) {
+    completedChunks = Math.min(totalChunks, Number(statusOnStart.received_chunks || 0));
+    uploadedBytes = Math.min(fileSize, completedChunks * effectiveChunkSize);
+    chunkIndex = completedChunks;
 
-    const position = uploadedBytes;
-    const length = Math.min(chunkSize, fileSize - position);
-    const end = position + length;
-    const chunkBlob = sliceBlob(fileBlob, position, end, payload.file.type || "video/mp4");
-    const chunkBytes = new Uint8Array(await chunkBlob.arrayBuffer());
-    const checksum = sha256Bytes(chunkBytes);
-    finalChecksum.update(chunkBytes);
-    const formData = new FormData();
-
-    formData.append("chunk_index", String(chunkIndex));
-    formData.append("checksum", checksum);
-    formData.append("start", String(position));
-    formData.append("end", String(end - 1));
-    formData.append("file_size", String(fileSize));
-    formData.append("file", chunkBlob, `${payload.file.name}.part${chunkIndex}`);
-
-    await apiRequest(ENDPOINTS.media.uploadChunk(uploadId), {
-      method: "PUT",
-      token,
-      body: formData,
-      headers: {
-        "Content-Range": `bytes ${position}-${end - 1}/${fileSize}`,
-      },
-      signal: options.signal,
-    });
-
-    uploadedBytes = end;
-    completedChunks += 1;
-    const now = Date.now();
-    const speed = getUploadSpeed({
-      bytesReceived: uploadedBytes,
-      lastBytesReceived: lastSpeedBytes,
-      now,
-      lastTickAt,
-    });
-    const progressGate = shouldEmitProgress({
-      bytesReceived: uploadedBytes,
-      lastBytesReceived: lastEmittedBytes,
-      lastEmittedAt,
+    options.onProgress?.({
+      mode: "chunked",
+      phase: "resuming",
+      uploadId,
+      progress: fileSize > 0 ? uploadedBytes / fileSize : 0,
+      uploadedChunks: completedChunks,
+      totalChunks,
+      uploadedBytes,
       totalBytes: fileSize,
+      uploadSpeedBps: 0,
     });
-
-    if (progressGate.shouldEmit) {
-      options.onProgress?.({
-        mode: "chunked",
-        phase: "uploading",
-        uploadId,
-        progress: uploadedBytes / fileSize,
-        uploadedChunks: completedChunks,
-        totalChunks,
-        uploadedBytes,
-        totalBytes: fileSize,
-        uploadSpeedBps: speed,
-      });
-      lastEmittedAt = progressGate.now;
-      lastEmittedBytes = uploadedBytes;
-    }
-
-    lastTickAt = now;
-    lastSpeedBytes = uploadedBytes;
-    chunkIndex += 1;
   }
+
+    const retryChunkCount = Number(options?.chunkRetryCount ?? 4);
+    const baseDelayMs = Number(options?.chunkRetryBaseDelayMs ?? 1000);
+    const maxDelayMs = Number(options?.chunkRetryMaxDelayMs ?? 30000);
+
+    const delay = (ms) =>
+      new Promise((resolve) => {
+        setTimeout(resolve, ms);
+      });
+
+    const jitter = (ms) => {
+      const j = Math.floor(Math.random() * 0.25 * ms);
+      return ms + j;
+    };
+
+    const shouldRetryError = (error) => {
+      const msg = String(error?.message || "").toLowerCase();
+      if (error?.name === "AbortError") return false;
+      if (msg.includes("unauthorized") || error?.status === 401 || error?.status === 403) return false;
+      if (error?.status && [400, 404, 409, 422].includes(error.status)) return false;
+      return true;
+    };
+
+    while (chunkIndex < totalChunks && uploadedBytes < fileSize) {
+      if (options.signal?.aborted) {
+        const abortError = new Error("Upload cancelled");
+        abortError.name = "AbortError";
+        throw abortError;
+      }
+
+      const serverStatus = await getChunkUploadStatus(uploadId, token, options.signal);
+      const serverReceivedChunks = Number(serverStatus?.received_chunks || 0);
+      if (serverReceivedChunks > chunkIndex) {
+        const resumedChunks = Math.min(totalChunks, serverReceivedChunks);
+        completedChunks = resumedChunks;
+        uploadedBytes = Math.min(fileSize, completedChunks * effectiveChunkSize);
+        chunkIndex = resumedChunks;
+        options.onProgress?.({
+          mode: "chunked",
+          phase: "resuming",
+          uploadId,
+          progress: fileSize > 0 ? uploadedBytes / fileSize : 0,
+          uploadedChunks: completedChunks,
+          totalChunks,
+          uploadedBytes,
+          totalBytes: fileSize,
+          uploadSpeedBps: 0,
+        });
+        continue;
+      }
+
+      const position = chunkIndex * effectiveChunkSize;
+      const length = Math.min(effectiveChunkSize, fileSize - position);
+      const end = position + length;
+      const chunkBlob = await createFileChunk(payload.file.uri, position, end, payload.file.type || "video/mp4");
+      const chunkBytes = new Uint8Array(await chunkBlob.arrayBuffer());
+      const checksum = sha256Bytes(chunkBytes);
+      finalChecksum.update(chunkBytes);
+      const formData = new FormData();
+
+      formData.append("chunk_index", String(chunkIndex));
+      formData.append("checksum", checksum);
+      formData.append("start", String(position));
+      formData.append("end", String(end - 1));
+      formData.append("file_size", String(fileSize));
+      formData.append("file", chunkBlob, `${payload.file.name}.part${chunkIndex}`);
+
+      let lastError;
+      let attempt = 0;
+      while (attempt < retryChunkCount) {
+        try {
+          await apiRequest(ENDPOINTS.media.uploadChunk(uploadId), {
+            method: "PUT",
+            token,
+            body: formData,
+            headers: {
+              "Content-Range": `bytes ${position}-${end - 1}/${fileSize}`,
+            },
+            signal: options.signal,
+          });
+          lastError = null;
+          break;
+        } catch (error) {
+          lastError = error;
+          attempt += 1;
+
+          if (options.signal?.aborted) {
+            throw lastError;
+          }
+
+          if (!shouldRetryError(lastError) || attempt >= retryChunkCount) {
+            throw lastError;
+          }
+
+          const backoffMs = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempt - 1));
+          const waitMs = jitter(backoffMs);
+          options.onProgress?.({
+            mode: "chunked",
+            phase: "retrying",
+            uploadId,
+            progress: fileSize > 0 ? uploadedBytes / fileSize : 0,
+            uploadedChunks: completedChunks,
+            totalChunks,
+            uploadedBytes,
+            totalBytes: fileSize,
+            uploadSpeedBps: 0,
+          });
+          if (__DEV__) {
+            console.warn(`[VideoUploadService] chunk retry`, {
+              uploadId,
+              chunkIndex,
+              attempt,
+              waitMs,
+              error: lastError?.message || String(lastError),
+            });
+          }
+          await delay(waitMs);
+
+          // Before the next attempt, re-check server status so we don't re-upload a chunk
+          // that was actually accepted while we were offline/retrying.
+          const serverStatusAfter = await getChunkUploadStatus(uploadId, token, options.signal);
+          const serverReceivedChunksAfter = Number(serverStatusAfter?.received_chunks || 0);
+          if (serverReceivedChunksAfter > chunkIndex) {
+            const resumedChunks = Math.min(totalChunks, serverReceivedChunksAfter);
+            completedChunks = resumedChunks;
+            uploadedBytes = Math.min(fileSize, completedChunks * effectiveChunkSize);
+            chunkIndex = resumedChunks;
+            options.onProgress?.({
+              mode: "chunked",
+              phase: "resuming",
+              uploadId,
+              progress: fileSize > 0 ? uploadedBytes / fileSize : 0,
+              uploadedChunks: completedChunks,
+              totalChunks,
+              uploadedBytes,
+              totalBytes: fileSize,
+              uploadSpeedBps: 0,
+            });
+            break;
+          }
+        }
+      }
+
+      if (lastError) {
+        throw lastError;
+      }
+
+      if (chunkIndex >= totalChunks) {
+        break;
+      }
+
+      uploadedBytes = end;
+      completedChunks += 1;
+      const now = Date.now();
+      const speed = getUploadSpeed({
+        bytesReceived: uploadedBytes,
+        lastBytesReceived: lastSpeedBytes,
+        now,
+        lastTickAt,
+      });
+      const progressGate = shouldEmitProgress({
+        bytesReceived: uploadedBytes,
+        lastBytesReceived: lastEmittedBytes,
+        lastEmittedAt,
+        totalBytes: fileSize,
+      });
+
+      if (progressGate.shouldEmit) {
+        options.onProgress?.({
+          mode: "chunked",
+          phase: "uploading",
+          uploadId,
+          progress: uploadedBytes / fileSize,
+          uploadedChunks: completedChunks,
+          totalChunks,
+          uploadedBytes,
+          totalBytes: fileSize,
+          uploadSpeedBps: speed,
+        });
+        lastEmittedAt = progressGate.now;
+        lastEmittedBytes = uploadedBytes;
+      }
+
+      lastTickAt = now;
+      lastSpeedBytes = uploadedBytes;
+      chunkIndex += 1;
+    }
 
   const completed = await apiRequest(ENDPOINTS.media.completeUpload(uploadId), {
     method: "POST",

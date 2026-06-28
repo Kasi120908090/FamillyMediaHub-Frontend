@@ -11,8 +11,12 @@ const hasReadableMediaPermission = (result) =>
       result?.accessPrivileges === "limited"
   );
 
+const hasFullMediaAccess = (result) =>
+  Boolean(result?.granted || result?.status === "granted" || result?.accessPrivileges === "all");
+
 const getPermissionPayload = (result, extra = {}) => ({
   granted: hasReadableMediaPermission(result),
+  hasFullAccess: hasFullMediaAccess(result),
   source: "media-library",
   status: result?.status,
   accessPrivileges: result?.accessPrivileges,
@@ -110,18 +114,18 @@ export const checkMediaLibraryPermissions = async () => {
  */
 export const ensureMediaLibraryPermissions = async () => {
   const check = await checkMediaLibraryPermissions();
-  
+
   if (check.granted) {
     return { ...check, granted: true, alreadyGranted: true };
   }
 
   if (!check.canAskAgain) {
-    return { 
-      granted: false, 
+    return {
+      granted: false,
       permanent: true,
       message: "Permission permanently denied. Please enable in device settings."
     };
   }
 
   return await requestMediaLibraryPermissions();
-}; 
+};

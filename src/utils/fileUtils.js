@@ -1,5 +1,4 @@
-import { Platform } from "react-native";
-import * as FileSystem from "expo-file-system/legacy";
+import * as FileSystem from "expo-file-system";
 import * as MediaLibrary from "expo-media-library";
 
 const sanitizeFileName = (value) =>
@@ -20,8 +19,10 @@ const getExtension = (uri, fallback = "bin") => {
   return match?.[1]?.toLowerCase() || fallback;
 };
 
+const fileSystemCompat = FileSystem;
+
 const getCacheUri = (filename) => {
-  const directory = FileSystem.cacheDirectory || FileSystem.documentDirectory || "";
+  const directory = fileSystemCompat?.cacheDirectory || fileSystemCompat?.documentDirectory || "";
   return `${directory}${filename}`;
 };
 
@@ -103,7 +104,7 @@ const getAssetLocalUri = async (uri) => {
     if (typeof assetInfo?.uri === "string" && assetInfo.uri.startsWith("file://")) {
       return assetInfo.uri;
     }
-  } catch (error) {
+  } catch (_error) {
     // Fallback to copy behavior below.
   }
 
@@ -118,24 +119,18 @@ const copyToCacheAsync = async (uri, fallbackName) => {
     return ensureFileUri(target);
   } catch (copyError) {
     try {
-      const base64 = await FileSystem.readAsStringAsync(uri, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      await FileSystem.writeAsStringAsync(target, base64, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      return ensureFileUri(target);
-    } catch (readError) {
-      try {
-        const downloaded = await FileSystem.downloadAsync(uri, target);
-        return ensureFileUri(downloaded?.uri || target);
-      } catch (downloadError) {
-        throw new Error(
-          `Unable to prepare file for upload. Source URI: ${uri}. ${
-            downloadError?.message || readError?.message || copyError?.message || "Invalid file URI"
-          }`
-        );
+      if (uri.startsWith("file://")) {
+        return ensureFileUri(uri);
       }
+
+      const downloaded = await FileSystem.downloadAsync(uri, target);
+      return ensureFileUri(downloaded?.uri || target);
+    } catch (downloadError) {
+      throw new Error(
+        `Unable to prepare file for upload. Source URI: ${uri}. ${
+          downloadError?.message || copyError?.message || "Invalid file URI"
+        }`
+      );
     }
   }
 };
@@ -202,7 +197,7 @@ export const getFileSizeAsync = async (uri) => {
     if (info?.exists && Number(info.size || 0) > 0) {
       return Number(info.size);
     }
-  } catch (error) {
+  } catch (_error) {
     // ignore and fallback to asset info
   }
 
@@ -213,7 +208,7 @@ export const getFileSizeAsync = async (uri) => {
       if (assetSize > 0) {
         return assetSize;
       }
-    } catch (error) {
+    } catch (_error) {
       // ignore
     }
   }

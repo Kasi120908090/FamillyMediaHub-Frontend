@@ -1,4 +1,4 @@
-import * as FileSystem from "expo-file-system/legacy";
+import * as FileSystem from "expo-file-system";
 import {
   SUPPORTED_FILE_EXTENSIONS,
   SUPPORTED_IMAGE_EXTENSIONS,
@@ -44,6 +44,11 @@ const MIME_BY_EXTENSION = {
 
 const firstString = (...values) =>
   values.find((value) => typeof value === "string" && value.trim())?.trim() || "";
+
+const coercePositiveFileSize = (value) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+};
 
 export const getPreparedFileExtension = (value = "") => {
   const clean = String(value || "").split("?")[0].split("#")[0];
@@ -98,14 +103,24 @@ const getMediaType = ({ extension, mimeType, category, mediaType, kind }) => {
   return null;
 };
 
+const fileSystemCompat = FileSystem;
+
 const computeSha256IfSafe = async (uri, fileSize, maxHashBytes) => {
   if (!uri || !fileSize || fileSize > maxHashBytes) {
-    return { sha256Hash: "", skippedReason: fileSize > maxHashBytes ? "file_too_large_for_memory_safe_hash" : "" };
+    return {
+      sha256Hash: "",
+      skippedReason: fileSize > maxHashBytes ? "file_too_large_for_memory_safe_hash" : "",
+    };
   }
 
   try {
+    const fileInfo = await FileSystem.getInfoAsync(uri, { size: true });
+    if (!fileInfo?.exists || Number(fileInfo?.size || 0) <= 0 || Number(fileInfo.size) > maxHashBytes) {
+      return { sha256Hash: "", skippedReason: "hash_skipped_for_size" };
+    }
+
     const base64 = await FileSystem.readAsStringAsync(uri, {
-      encoding: FileSystem.EncodingType.Base64,
+      encoding: fileSystemCompat?.EncodingType?.Base64 || "base64",
     });
     return { sha256Hash: sha256Bytes(base64ToBytes(base64)), skippedReason: "" };
   } catch (error) {
@@ -114,23 +129,24 @@ const computeSha256IfSafe = async (uri, fileSize, maxHashBytes) => {
 };
 
 export const prepareMediaForUpload = async (asset = {}, options = {}) => {
-  if (!asset?.uri && !asset?.localUri && !asset?.local_uri) {
+  const assetUri = firstString(asset.uri, asset.localUri, asset.local_uri);
+  if (!assetUri) {
     throw new Error("Upload asset is missing a URI.");
   }
 
-  const fallbackCategory = options.category || asset.category || asset.mediaType || asset.kind || "file";
-  const originalFileName = getOriginalFileName(asset, fallbackCategory);
-  const normalizedUri = await normalizeUploadUri(firstString(asset.uri, asset.localUri, asset.local_uri), originalFileName);
+  const category = options.category || asset.category || asset.mediaType || asset.kind || "file";
+  const originalFileName = getOriginalFileName(asset, category);
+  const normalizedUri = await normalizeUploadUri(assetUri, originalFileName);
   const extension = getPreparedFileExtension(originalFileName) || getFileExtensionFromUri(normalizedUri, "bin");
   const explicitMime = firstString(asset.mimeType, asset.content_type, asset.contentType, asset.type).toLowerCase();
   const mimeType = explicitMime.includes("/")
     ? explicitMime
     : getMimeTypeFromPreparedExtension(extension);
-  const fileSize = Number(asset.size || asset.fileSize || asset.file_size || 0) || (await getFileSizeAsync(normalizedUri));
+  const fileSize = coercePositiveFileSize(asset.size || asset.fileSize || asset.file_size) ?? (await getFileSizeAsync(normalizedUri));
   const mediaType = getMediaType({
     extension,
     mimeType,
-    category: options.category || asset.category,
+    category,
     mediaType: asset.mediaType,
     kind: asset.kind,
   });

@@ -1,4 +1,4 @@
-﻿import { resolveMediaUri } from "../services/api";
+import { resolveMediaUri } from "../services/api";
 import { ENDPOINTS } from "../config/endpoints";
 import { Image } from "expo-image";
 
@@ -10,11 +10,21 @@ export const getMediaUri = (item) =>
     item?.previewUri ||
     item?.uri ||
     item?.localUri ||
-    item?.file_path
+    item?.file_path ||
+    item?.backup_file_path ||
+    item?.download_url ||
+    item?.url ||
+    item?.fileUri ||
+    item?.path ||
+    item?.stored_file_name ||
+    item?.original_file_name
   );
 
+export const getExplicitMediaId = (item) =>
+  item?.media_id ?? item?.mediaId ?? item?.digital_file_id ?? item?.digitalFileId ?? null;
+
 export const getMediaItemId = (item) =>
-  item?.id ?? item?.media_id ?? item?.mediaId ?? item?.digital_file_id ?? item?.digitalFileId ?? null;
+  getExplicitMediaId(item) ?? item?.id ?? null;
 
 export const isVideoMedia = (item) => {
   const category = String(item?.category || item?.type || "").toLowerCase();
@@ -30,9 +40,10 @@ export const isVideoMedia = (item) => {
 };
 
 export const getVideoStreamUri = (item) => {
-  const mediaId = getMediaItemId(item);
+  const explicitMediaId = getExplicitMediaId(item);
+  const mediaId = explicitMediaId ?? getMediaItemId(item);
 
-  if (mediaId && isVideoMedia(item)) {
+  if (mediaId && isVideoMedia(item) && (explicitMediaId || !isBackupMedia(item))) {
     return resolveMediaUri(ENDPOINTS.media.videoStream(mediaId));
   }
 
@@ -81,13 +92,13 @@ export const getMediaSource = (item, token, uriOverride) => {
   if (!uri) {
     return null;
   }
-
   const source = { uri };
   if (mediaRequiresAuth(item) && token) {
     source.headers = {
       Authorization: `Bearer ${token}`,
     };
   }
+
   return source;
 };
 
@@ -119,6 +130,15 @@ const getContentType = (uri) => {
   return "progressive";
 };
 
+const shouldUseNativeVideoCache = (source) =>
+  Boolean(
+    source?.uri &&
+      /^https?:\/\//i.test(String(source.uri)) &&
+      source.contentType !== "hls" &&
+      source.contentType !== "dash" &&
+      source.contentType !== "smoothStreaming"
+  );
+
 export const getVideoSource = (source) => {
   const uri = typeof source === "string" ? source : source?.uri;
   const contentType = source?.contentType || (uri ? getContentType(uri) : null);
@@ -131,6 +151,10 @@ export const getVideoSource = (source) => {
     ...(typeof source === "object" && source ? source : {}),
     uri,
     contentType,
+    useCaching:
+      typeof source === "object" && source?.useCaching !== undefined
+        ? source.useCaching
+        : shouldUseNativeVideoCache({ uri, contentType }),
   };
 };
 
@@ -156,15 +180,22 @@ export const getVideoThumbnailUri = (item) => {
     item?.metadata?.thumbnail_url,
     item?.metadata?.thumbnail_path,
     item?.metadata?.video?.thumbnail_url,
-    item?.metadata?.video?.thumbnail_path
+    item?.metadata?.video?.thumbnail_path,
+    item?.backup_file_path,
+    item?.download_url,
+    item?.url
   );
 
   if (thumbnailPath) {
     return resolveMediaUri(thumbnailPath);
   }
 
-  const mediaId = getMediaItemId(item);
-  if (mediaId && isVideoMedia(item)) {
+  const explicitMediaId = getExplicitMediaId(item);
+  const mediaId = explicitMediaId ?? getMediaItemId(item);
+
+  // Backup items may not have an existing media thumbnail endpoint.
+  // Prefer local thumbnail generation for backup videos unless we have an explicit media identifier.
+  if (mediaId && isVideoMedia(item) && explicitMediaId) {
     return resolveMediaUri(ENDPOINTS.media.videoThumbnail(mediaId));
   }
 
@@ -176,7 +207,6 @@ export const getVideoThumbnailSource = (item, token) => {
   if (!uri) {
     return null;
   }
-
   const source = { uri };
   if (token && (mediaRequiresAuth(item) || isVideoMedia(item))) {
     source.headers = { Authorization: `Bearer ${token}` };

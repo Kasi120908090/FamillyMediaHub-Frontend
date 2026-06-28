@@ -51,7 +51,7 @@ yarn-error.*
 .env*.local
 
 # backend
-FamilyMediaHub-Backend2/
+FamilyMediaHub-Backend3/
 
 # typescript
 *.tsbuildinfo

@@ -23,7 +23,7 @@ import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
 import FileViewer from "../../components/media/FileViewer";
 import ImageViewer from "../../components/media/ImageViewer";
-import VideoFullScreenViewer from "../../components/media/VideoFullScreenViewer";
+import MediaViewer from "../../components/media/MediaViewer";
 import AppHeader from "../../components/navigation/AppHeader";
 import {
   SearchFilterBar,
@@ -200,6 +200,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   const [selectedFile, setSelectedFile] = useState(null);
   const [selectedImageFile, setSelectedImageFile] = useState(null);
   const [selectedVideoFile, setSelectedVideoFile] = useState(null);
+  const [viewerVisible, setViewerVisible] = useState(false);
   const [selectedVideoThumbnailUri, setSelectedVideoThumbnailUri] = useState(null);
   const [sceneReady, setSceneReady] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -411,6 +412,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
 
     if (openCategory === "video") {
       setSelectedVideoFile(item);
+      setViewerVisible(true);
       setSelectedVideoThumbnailUri(null);
       const thumbnailUri = await getOrCreateVideoThumbnailUri(item, getFileUri(item), { token: authToken });
       setSelectedVideoThumbnailUri(thumbnailUri);
@@ -634,23 +636,19 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         getImageTitle={getFileTitle}
       />
 
-      <VideoFullScreenViewer
-        visible={Boolean(selectedVideoFile)}
-        sourceUri={selectedVideoFile ? getFileUri(selectedVideoFile) : null}
-        thumbnailUri={selectedVideoThumbnailUri}
-        mediaItem={selectedVideoFile}
-        authToken={authToken}
-        progressOwner={currentUser}
-        canDelete={canManageMedia}
+      <MediaViewer
+        mediaItems={selectedVideoFile ? [selectedVideoFile] : []}
+        initialIndex={0}
+        visible={viewerVisible}
         onClose={() => {
+          setViewerVisible(false);
           setSelectedVideoFile(null);
-          setSelectedVideoThumbnailUri(null);
         }}
-        onDelete={() => {
-          if (selectedVideoFile) {
-            confirmDeleteFile(selectedVideoFile);
-          }
-        }}
+        onDelete={canManageMedia ? confirmDeleteFile : null}
+        progressOwner={currentUser}
+        getImageUri={getFileUri}
+        getImageSource={getAuthenticatedFileSource}
+        getImageTitle={getFileTitle}
       />
     </View>
   );

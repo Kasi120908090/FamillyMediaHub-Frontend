@@ -1,0 +1,131 @@
+const normalizeStatus = (status) => {
+  const n = Number(status);
+  return Number.isFinite(n) ? n : null;
+};
+
+function isAbort(error) {
+  if (!error) return false;
+  return error?.name === "AbortError" || String(error?.message || "").toLowerCase().includes("abort");
+}
+
+function getMessage(error) {
+  return error?.message || error?.data?.message || error?.data?.detail || "";
+}
+
+function getServerHint(error) {
+  return error?.data || error?.response || error;
+}
+
+export function mapUploadError(error) {
+  if (isAbort(error)) {
+    return {
+      title: "Upload cancelled",
+      message: "Your upload was cancelled.",
+      recoverable: false,
+      retryable: false,
+    };
+  }
+
+  const msg = String(getMessage(error) || "").trim();
+  const lower = msg.toLowerCase();
+  const status = normalizeStatus(error?.status);
+
+  // Offline / network issues
+  if (
+    lower.includes("network request failed") ||
+    lower.includes("unable to reach the server") ||
+    lower.includes("offline") ||
+    lower.includes("timed out") ||
+    lower.includes("timeout")
+  ) {
+    // If it looks like timeout, we allow retry.
+    const isTimeout = lower.includes("timeout") || lower.includes("timed out");
+    return {
+      title: isTimeout ? "Upload timed out" : "No connection",
+      message: isTimeout
+        ? "The upload connection timed out. We can retry automatically."
+        : "You're offline or your device can't reach the server. Upload will resume when you reconnect.",
+      recoverable: true,
+      retryable: isTimeout,
+    };
+  }
+
+  // Unauthorized / Forbidden
+  if (status === 401 || error?.code === "UNAUTHORIZED" || lower.includes("unauthorized")) {
+    return {
+      title: "Session expired",
+      message: "Please sign in again to continue the upload.",
+      recoverable: true,
+      retryable: false,
+    };
+  }
+
+  if (status === 403 || lower.includes("forbidden")) {
+    return {
+      title: "Not allowed",
+      message: "You don't have permission to upload to this account or device.",
+      recoverable: false,
+      retryable: false,
+    };
+  }
+
+  // Validation / schema
+  if (status === 400 || status === 422 || lower.includes("validation")) {
+    return {
+      title: "Upload validation failed",
+      message: msg || "The server rejected the upload request.",
+      recoverable: false,
+      retryable: false,
+    };
+  }
+
+  // Checksum mismatch
+  if (lower.includes("checksum") && (lower.includes("mismatch") || lower.includes("invalid"))) {
+    return {
+      title: "Checksum mismatch",
+      message: "The file checksum didn't match what the server expected. Retrying may help.",
+      recoverable: true,
+      retryable: true,
+    };
+  }
+
+  // Upload expired
+  if (lower.includes("expired")) {
+    return {
+      title: "Upload expired",
+      message: "The upload session expired. We'll start a fresh upload.",
+      recoverable: true,
+      retryable: true,
+    };
+  }
+
+  // Server unavailable
+  if ([502, 503, 504].includes(status) || lower.includes("unavailable") || lower.includes("server error")) {
+    return {
+      title: "Server unavailable",
+      message: "The server is temporarily unavailable. We'll retry automatically.",
+      recoverable: true,
+      retryable: true,
+    };
+  }
+
+  // Fallback categories
+  if (msg) {
+    return {
+      title: "Upload failed",
+      message: msg,
+      recoverable: true,
+      retryable: true,
+    };
+  }
+
+  const hint = getServerHint(error);
+  return {
+    title: "Upload failed",
+    message: "Unexpected error occurred while uploading.",
+    recoverable: true,
+    retryable: true,
+    details: hint,
+  };
+}
+

@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Image,
   InteractionManager,
   ScrollView,
@@ -94,60 +95,108 @@ const getPreviewSource = (item, token) => {
   return { uri };
 };
 
+const getBackupItemIdentity = (item = {}) => {
+  const candidates = [
+    item.id,
+    item.upload_id || item.uploadId,
+    item.sha256_hash || item.sha256Hash,
+    item.local_uri || item.localUri || item.uri,
+    item.file_path || item.filePath,
+    item.original_file_name || item.originalFileName || item.file_name || item.fileName || item.name,
+    `${item.file_name || item.fileName || item.name || ""}:${item.file_size || item.fileSize || item.size || 0}:${item.content_type || item.contentType || item.mimeType || ""}`,
+  ];
+
+  return String(candidates.find(Boolean) || "");
+};
+
+const dedupeBackupItems = (items = []) => {
+  const seen = new Set();
+
+  return (Array.isArray(items) ? items : []).filter((item) => {
+    const identity = getBackupItemIdentity(item);
+    if (!identity || seen.has(identity)) {
+      return false;
+    }
+
+    seen.add(identity);
+    return true;
+  });
+};
+
 export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
   const { authToken } = useAuth();
   const { viewerProfile } = useProfile();
   const [snapshot, setSnapshot] = useState({ items: [], meta: {}, storageType: "pending" });
+  const [isLoading, setIsLoading] = useState(true);
   const [backupItems, setBackupItems] = useState([]);
   const [serverOnline, setServerOnline] = useState(null);
   const queueManager = useMemo(() => new BackupQueueManager(), []);
 
-  const refreshBackupState = useCallback(async () => {
-    const nextSnapshot = await backupService.getQueueSnapshot();
-    setSnapshot(nextSnapshot);
-
-    if (!authToken) {
-      setServerOnline(null);
-      setBackupItems([]);
-      return;
-    }
-
-    try {
-      await backupService.checkHealth(authToken);
-      setServerOnline(true);
-      setBackupItems(await backupService.listBackups(authToken));
-    } catch (error) {
-      setServerOnline(false);
-    }
+  // Use a ref to hold the auth token to avoid making it a dependency of useEffect
+  const authTokenRef = useRef(authToken);
+  useEffect(() => {
+    authTokenRef.current = authToken;
   }, [authToken]);
 
   useEffect(() => {
     let isCancelled = false;
     let intervalId;
+    const abortController = new AbortController();
 
-    const task = InteractionManager.runAfterInteractions(() => {
-      if (isCancelled) {
+    const refreshBackupState = async () => {
+      if (isCancelled) return;
+
+      // Always get the latest queue snapshot
+      const nextSnapshot = await backupService.getQueueSnapshot();
+      if (!isCancelled) {
+        setSnapshot(nextSnapshot);
+      }
+
+      const currentToken = authTokenRef.current;
+      if (!currentToken) {
+        setServerOnline(null);
+        setBackupItems([]);
+        setIsLoading(false);
         return;
       }
 
+      try {
+        await backupService.checkHealth(currentToken, { signal: abortController.signal });
+        const items = await backupService.listBackups(currentToken, { signal: abortController.signal });
+        if (!isCancelled) {
+          setServerOnline(true);
+          setBackupItems(items);
+        }
+      } catch (error) {
+        if (error.name !== 'AbortError' && !isCancelled) {
+          setServerOnline(false);
+        }
+      } finally {
+        if (!isCancelled) {
+          setIsLoading(false);
+        }
+      }
+    };
+
+    const task = InteractionManager.runAfterInteractions(() => {
+      if (isCancelled) return;
       refreshBackupState().catch(() => {});
-      intervalId = setInterval(() => {
-        refreshBackupState().catch(() => {});
-      }, 5000);
+      intervalId = setInterval(refreshBackupState, 5000);
     });
 
     return () => {
       isCancelled = true;
+      abortController.abort();
       task.cancel();
       if (intervalId) {
         clearInterval(intervalId);
       }
     };
-  }, [refreshBackupState]);
+  }, []); // Empty dependency array ensures this effect runs only once on mount
 
   const unifiedItems = useMemo(() => {
     const all = [...(snapshot.items || []), ...backupItems];
-    return Array.from(new Map(all.map(item => [item.id || item.file_name, item])).values());
+    return dedupeBackupItems(all);
   }, [backupItems, snapshot.items]);
 
   const stats = useMemo(() => {
@@ -225,9 +274,9 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
         await queueManager.cancel(item.id);
       }
 
-      await refreshBackupState().catch(() => {});
+      // The polling interval will refresh the state, no need for an immediate manual refresh.
     },
-    [queueManager, refreshBackupState]
+    [queueManager]
   );
 
   return (
@@ -306,6 +355,12 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
             onPress={() => navigation.jumpTo("Gallery", { mediaTab: "Files" })}
           />
         </View>
+
+        {isLoading && (
+          <View style={styles.loadingContainer}>
+            <ActivityIndicator size="small" color="#5B3FFF" />
+          </View>
+        )}
 
         <SectionHeader
           title="Recent Items"
@@ -547,6 +602,11 @@ const styles = StyleSheet.create({
   content: {
     paddingTop: 42,
     paddingBottom: 164,
+  },
+  loadingContainer: {
+    paddingVertical: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   header: {
     flexDirection: "row",
