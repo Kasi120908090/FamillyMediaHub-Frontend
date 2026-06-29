@@ -536,17 +536,18 @@ export const backupService = {
       const completeContext = getBackupLogContext(current, {
         uploadId,
         httpMethod: "POST",
-        endpoint: ENDPOINTS.backup.complete(uploadId),
-        requestBody: {
-          upload_id: uploadId,
-          final_checksum: sha256Hash || null,
-          backendComputesChecksum: true,
-        },
+        endpoint: ENDPOINTS.backup.complete(uploadId)
       });
+      const completeBody = {
+        upload_id: uploadId,
+        final_checksum: sha256Hash || null,
+        backendComputesChecksum: true,
+      };
       logger.backup("BACKUP_UPLOAD_COMPLETE_REQUEST", completeContext);
       const completeResponse = await apiRequest(ENDPOINTS.backup.complete(uploadId), {
         method: "POST",
         token,
+        body: completeBody,
         backupLogContext: completeContext,
       });
       logger.backup("BACKUP_UPLOAD_COMPLETE_RESPONSE", {

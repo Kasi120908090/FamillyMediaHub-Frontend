@@ -43,6 +43,7 @@ const normalizeQueueItem = (item) => ({
   device_id: item.device_id || item.deviceId || null,
   duration: Number(item.duration || 0),
   child_id: item.child_id || item.childId || null,
+  dedup_key: item.dedup_key || item.dedupKey || null,
   sha256_hash: item.sha256_hash || item.sha256Hash || "",
   bytes_received: Number(item.bytes_received || item.bytesReceived || 0),
   status: item.status || BACKUP_QUEUE_STATUS.PENDING,
@@ -77,6 +78,7 @@ const queueItemColumns = [
   "device_id",
   "duration",
   "child_id",
+  "dedup_key",
   "sha256_hash",
   "bytes_received",
   "status",
@@ -191,6 +193,7 @@ const createSQLiteStore = () => {
           device_id INTEGER,
           duration REAL NOT NULL DEFAULT 0,
           child_id INTEGER,
+          dedup_key TEXT,
           sha256_hash TEXT,
           bytes_received INTEGER NOT NULL DEFAULT 0,
           status TEXT NOT NULL,
@@ -240,6 +243,7 @@ const createSQLiteStore = () => {
         await addColumn("max_attempts", "INTEGER NOT NULL DEFAULT 5");
         await addColumn("next_retry_at", "TEXT");
         await addColumn("last_error_code", "TEXT");
+        await addColumn("dedup_key", "TEXT");
         await addColumn("upload_speed_bps", "INTEGER NOT NULL DEFAULT 0");
       } catch (migrationError) {
         console.error("[BackupQueueStore] SQLite migration failed:", migrationError);
@@ -374,6 +378,7 @@ export const backupQueueStore = {
       kind: asset.kind || asset.mediaType || defaults.kind,
       duration: asset.duration || 0,
       device_id: defaults.device_id,
+      dedup_key: asset.dedup_key,
       child_id: defaults.child_id,
       status: defaults.status,
     }),

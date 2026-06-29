@@ -56,6 +56,85 @@ const getUploadId = (response) =>
 const getCompletedMedia = (response) =>
   response?.media || response?.item || response?.data || response;
 
+const delay = (ms) =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+const isCancelledUpload = (error) =>
+  error?.name === "AbortError" ||
+  String(error?.message || "").toLowerCase().includes("cancel");
+
+const isChecksumMismatch = (message) =>
+  message.includes("checksum") && (message.includes("mismatch") || message.includes("invalid"));
+
+const isValidationFailure = (status, message) =>
+  [400, 422].includes(status) || message.includes("validation");
+
+const isRetryableFirstRequestError = (error) => {
+  if (isCancelledUpload(error)) return false;
+
+  const status = Number(error?.status);
+  const message = String(error?.message || error?.data?.message || error?.data?.detail || "").toLowerCase();
+
+  if ([401, 403, 404, 422].includes(status)) return false;
+  if (isChecksumMismatch(message) || isValidationFailure(status, message)) return false;
+
+  if ([408, 425, 429, 500, 502, 503, 504].includes(status)) return true;
+  if (
+    message.includes("network request failed") ||
+    message.includes("unable to reach") ||
+    message.includes("offline") ||
+    message.includes("timed out") ||
+    message.includes("timeout") ||
+    message.includes("server unavailable") ||
+    error instanceof TypeError
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
+const runFirstUploadRequestWithRetry = async (request, options, context = {}) => {
+  const retryDelays = [1000, 2000];
+  let attempt = 0;
+
+  while (attempt <= retryDelays.length) {
+    try {
+      return await request(attempt + 1);
+    } catch (error) {
+      if (options.signal?.aborted || !isRetryableFirstRequestError(error) || attempt >= retryDelays.length) {
+        throw error;
+      }
+
+      const waitMs = retryDelays[attempt];
+      attempt += 1;
+
+      options.onProgress?.({
+        ...context,
+        phase: "retrying",
+        retryAttempt: attempt,
+        retryDelayMs: waitMs,
+        uploadSpeedBps: 0,
+      });
+
+      if (__DEV__) {
+        console.warn("[VideoUploadService] retrying first upload request", {
+          phase: context.phase || "first_request",
+          attempt,
+          waitMs,
+          error: error?.message || String(error),
+        });
+      }
+
+      await delay(waitMs);
+    }
+  }
+
+  throw new Error("Upload failed before it could start.");
+};
+
 const prepareUploadPayload = async (payload) => {
   if (!payload || !payload.file || !payload.file.uri) {
     throw new Error("Upload payload is missing a valid file.");
@@ -112,12 +191,37 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
 
   appendOptionalUploadFields(initBody, payload);
 
-  const initResponse = await apiRequest(ENDPOINTS.media.initUpload, {
-    method: "POST",
-    token,
-    body: initBody,
-    signal: options.signal,
+  options.onProgress?.({
+    mode: "chunked",
+    phase: "creating_session",
+    progress: 0,
+    uploadedChunks: 0,
+    totalChunks: initBody.total_chunks,
+    uploadedBytes: 0,
+    totalBytes: fileSize,
+    uploadSpeedBps: 0,
   });
+
+  const preparingStartedAt = Date.now();
+  const initResponse = await runFirstUploadRequestWithRetry(
+    () =>
+      apiRequest(ENDPOINTS.media.initUpload, {
+        method: "POST",
+        token,
+        body: initBody,
+        signal: options.signal,
+      }),
+    options,
+    {
+      mode: "chunked",
+      phase: "creating_session",
+      progress: 0,
+      uploadedChunks: 0,
+      totalChunks: initBody.total_chunks,
+      uploadedBytes: 0,
+      totalBytes: fileSize,
+    }
+  );
 
   const uploadId = getUploadId(initResponse);
 
@@ -127,6 +231,16 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
 
   const effectiveChunkSize = Number(initResponse?.chunk_size_bytes || fallbackChunkSize) || fallbackChunkSize;
   const totalChunks = Math.max(1, Number(initResponse?.total_chunks || Math.ceil(fileSize / effectiveChunkSize)) || 1);
+
+  if (__DEV__) {
+    console.log("[VideoUploadService] upload session created", {
+      uploadId,
+      fileName: payload.file.name,
+      fileSize,
+      totalChunks,
+      preparingMs: Date.now() - preparingStartedAt,
+    });
+  }
 
   options.onUploadStart?.({ uploadId, mode: "chunked", totalChunks });
 
@@ -141,7 +255,7 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
 
   options.onProgress?.({
     mode: "chunked",
-    phase: "starting",
+    phase: "preparing_video",
     uploadId,
     progress: 0,
     uploadedChunks: 0,
@@ -150,6 +264,8 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     totalBytes: fileSize,
     uploadSpeedBps: 0,
   });
+
+  const uploadingStartedAt = Date.now();
 
   const statusOnStart = await getChunkUploadStatus(uploadId, token, options.signal);
   if (statusOnStart?.received_chunks) {
@@ -174,11 +290,6 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     const baseDelayMs = Number(options?.chunkRetryBaseDelayMs ?? 1000);
     const maxDelayMs = Number(options?.chunkRetryMaxDelayMs ?? 30000);
 
-    const delay = (ms) =>
-      new Promise((resolve) => {
-        setTimeout(resolve, ms);
-      });
-
     const jitter = (ms) => {
       const j = Math.floor(Math.random() * 0.25 * ms);
       return ms + j;
@@ -188,6 +299,7 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
       const msg = String(error?.message || "").toLowerCase();
       if (error?.name === "AbortError") return false;
       if (msg.includes("unauthorized") || error?.status === 401 || error?.status === 403) return false;
+      if (isChecksumMismatch(msg) || isValidationFailure(Number(error?.status), msg)) return false;
       if (error?.status && [400, 404, 409, 422].includes(error.status)) return false;
       return true;
     };
@@ -366,8 +478,17 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
     signal: options.signal,
   });
 
+  if (__DEV__) {
+    console.log("[VideoUploadService] chunked upload completed", {
+      uploadId,
+      totalChunks,
+      uploadingMs: Date.now() - uploadingStartedAt,
+    });
+  }
+
   options.onProgress?.({
     mode: "chunked",
+    phase: "finalizing",
     uploadId,
     progress: 1,
     uploadedChunks: totalChunks,
@@ -383,11 +504,38 @@ export const VideoUploadService = {
   shouldUseChunkedUpload: isLargeVideoUpload,
 
   async uploadMedia(payload, token, options = {}) {
+    options.onProgress?.({
+      mode: "standard",
+      phase: "checking_file",
+      progress: 0,
+      uploadedBytes: 0,
+      totalBytes: Number(payload?.file?.size || payload?.file?.fileSize || 0),
+      uploadSpeedBps: 0,
+    });
+
     const normalizedPayload = await prepareUploadPayload(payload);
+
+    options.onProgress?.({
+      mode: "standard",
+      phase: "metadata_ready",
+      progress: 0,
+      uploadedBytes: 0,
+      totalBytes: Number(normalizedPayload.file?.size || 0),
+      uploadSpeedBps: 0,
+    });
 
     if (isLargeVideoUpload(normalizedPayload)) {
       return uploadChunkedVideo(normalizedPayload, token, options);
     }
+
+    options.onProgress?.({
+      mode: "standard",
+      phase: "preparing_video",
+      progress: 0,
+      uploadedBytes: 0,
+      totalBytes: Number(normalizedPayload.file?.size || 0),
+      uploadSpeedBps: 0,
+    });
 
     const formData = new FormData();
 
@@ -419,11 +567,51 @@ export const VideoUploadService = {
       type: normalizedPayload.file.type,
     });
 
-    return apiRequest(ENDPOINTS.media.upload, {
-      method: "POST",
-      token,
-      body: formData,
-      signal: options.signal,
+    options.onProgress?.({
+      mode: "standard",
+      phase: "uploading",
+      progress: 0,
+      uploadedBytes: 0,
+      totalBytes: Number(normalizedPayload.file?.size || 0),
+      uploadSpeedBps: 0,
     });
+
+    const uploadStartedAt = Date.now();
+    const response = await runFirstUploadRequestWithRetry(
+      () =>
+        apiRequest(ENDPOINTS.media.upload, {
+          method: "POST",
+          token,
+          body: formData,
+          signal: options.signal,
+        }),
+      options,
+      {
+        mode: "standard",
+        phase: "uploading",
+        progress: 0,
+        uploadedBytes: 0,
+        totalBytes: Number(normalizedPayload.file?.size || 0),
+      }
+    );
+
+    if (__DEV__) {
+      console.log("[VideoUploadService] standard upload completed", {
+        fileName: normalizedPayload.file.name,
+        fileSize: normalizedPayload.file.size,
+        uploadingMs: Date.now() - uploadStartedAt,
+      });
+    }
+
+    options.onProgress?.({
+      mode: "standard",
+      phase: "finalizing",
+      progress: 1,
+      uploadedBytes: Number(normalizedPayload.file?.size || 0),
+      totalBytes: Number(normalizedPayload.file?.size || 0),
+      uploadSpeedBps: 0,
+    });
+
+    return response;
   },
 };

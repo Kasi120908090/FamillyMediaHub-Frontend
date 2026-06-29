@@ -152,6 +152,20 @@ export default class PersistentUploadQueue {
     if (changed) await this._flush();
   }
 
+  async updateItem(dedupeKey, patch = {}) {
+    let changed = false;
+    for (const it of this.state.items) {
+      if (it?.dedupeKey === dedupeKey) {
+        Object.assign(it, {
+          ...patch,
+          updatedAt: now(),
+        });
+        changed = true;
+      }
+    }
+    if (changed) await this._flush();
+  }
+
   async updateProgress(dedupeKey, patch = {}) {
     let changed = false;
     for (const it of this.state.items) {
@@ -229,4 +243,3 @@ export default class PersistentUploadQueue {
     await this._flush();
   }
 }
-

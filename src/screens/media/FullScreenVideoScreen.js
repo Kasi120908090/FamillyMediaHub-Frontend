@@ -197,19 +197,24 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
         panActivation="zoomed"
         onZoomChange={handleZoomChange}
       >
-        <VideoPlayer
-          key={`${videoSource.uri}-${resumeChoice || 'waiting'}`}
-          source={videoSource}
-          style={styles.video}
-          contentFit="contain"
-          shouldPlay={shouldPlay}
-          initialPositionSeconds={initialPositionSeconds}
-          surfaceType="textureView"
-          nativeControls={true}
-          loop={false}
-          onPlaybackProgress={handleProgress}
-          onPlaybackEnd={handlePlaybackEnd}
-        />
+        {/* Mount VideoPlayer only for the currently visible page.
+            Prevents off-screen decoder/texture resources from accumulating on Android. */}
+        {isActive ? (
+          <VideoPlayer
+            key={`${videoSource.uri}-${resumeChoice || 'waiting'}-${isActive ? 'active' : 'inactive'}`}
+            source={videoSource}
+            style={styles.video}
+            contentFit="contain"
+            shouldPlay={shouldPlay}
+            initialPositionSeconds={initialPositionSeconds}
+            surfaceType="textureView"
+            nativeControls={true}
+            loop={false}
+            onPlaybackProgress={handleProgress}
+            onPlaybackEnd={handlePlaybackEnd}
+          />
+        ) : null}
+
 
         {progressLoading && isActive && videoSource ? (
           <View style={styles.resumeOverlay}>

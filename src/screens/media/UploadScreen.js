@@ -11,9 +11,12 @@ import {
   TouchableOpacity,
   View,
   Animated, // Import Animated
-  AppState,
 } from "react-native";
 import NetInfo from "@react-native-community/netinfo";
+// TODO:
+// Migrate this upload path to the Expo SDK 54 File/Directory API.
+// Legacy API is temporarily retained to preserve production stability.
+import * as FileSystem from "expo-file-system/legacy";
 
 
 
@@ -29,11 +32,10 @@ import { softShadow, ui } from "../../components/media/MediaDesign";
 import { mediaService } from "../../services/mediaService";
 import PermissionManager from "../../services/PermissionManager";
 import { UploadStates } from "../../services/upload/UploadStateMachine";
-import UploadCoordinator from "../../services/upload/UploadCoordinator";
 import { useAuth } from "../../hooks/useAuth";
 import useUploadPicker from "../../hooks/useUploadPicker";
-import { apiRequest } from "../../services/api";
-import { ENDPOINTS } from "../../config/endpoints";
+import { mapUploadError } from "../../services/upload/UploadErrorMapper";
+import { prepareMediaForUpload } from "../../utils/mediaPreparation";
 
 
 
@@ -326,17 +328,97 @@ const AnimatedPreviewCard = React.memo(function AnimatedPreviewCard({
 const createUploadId = () =>
   `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+const getUploadReadinessKey = (file = {}) =>
+  [
+    String(file.uri || file.localUri || ""),
+    String(file.name || file.fileName || ""),
+    String(file.size || file.fileSize || 0),
+  ].join("|");
+
+const getStageProgress = (phase, rawProgress = 0) => {
+  const normalized = String(phase || "").toLowerCase();
+  const progress = Math.max(0, Math.min(1, Number(rawProgress) || 0));
+
+  if (normalized === "checking_file") return 0.05;
+  if (normalized === "metadata_ready") return 0.1;
+  if (normalized === "creating_session") return 0.2;
+  if (normalized === "preparing_video" || normalized === "starting") return 0.25;
+  if (normalized === "retrying" || normalized === "resuming" || normalized === "uploading") {
+    return 0.25 + progress * 0.7;
+  }
+  if (normalized === "verifying") return 0.98;
+  if (normalized === "finalizing") return 0.99;
+  if (normalized === "complete") return 1;
+
+  return Math.min(0.95, Math.max(0.25, progress));
+};
+
+const getUploadPhaseTitle = (phase) => {
+  switch (String(phase || "").toLowerCase()) {
+    case "checking_file":
+      return "Checking file";
+    case "metadata_ready":
+      return "Metadata ready";
+    case "creating_session":
+      return "Creating upload session";
+    case "preparing_video":
+    case "starting":
+      return "Preparing video";
+    case "uploading":
+      return "Uploading chunks";
+    case "retrying":
+      return "Retrying...";
+    case "resuming":
+      return "Resuming upload";
+    case "verifying":
+      return "Verifying upload";
+    case "finalizing":
+      return "Finalizing upload";
+    case "complete":
+      return "Completed";
+    default:
+      return "";
+  }
+};
+
+const assertPreparedFileReady = async (file, index) => {
+  if (!file?.uri) {
+    throw new Error(`Item ${index + 1} is missing a file URI.`);
+  }
+
+  if (!file?.type && !file?.mimeType) {
+    throw new Error(`Item ${index + 1} is missing a MIME type.`);
+  }
+
+  const fileSize = Number(file.size || file.fileSize || 0);
+  if (!fileSize) {
+    throw new Error(`Item ${index + 1} is missing a file size.`);
+  }
+
+  if (String(file.uri).startsWith("file://")) {
+    const info = await FileSystem.getInfoAsync(file.uri, { size: true });
+    if (!info?.exists) {
+      throw new Error(`Item ${index + 1} is no longer available on this device.`);
+    }
+    if (Number(info.size || 0) <= 0) {
+      throw new Error(`Item ${index + 1} has an invalid file size.`);
+    }
+  }
+
+  return true;
+};
+
 export default function UploadScreen({ navigation, route }) {
   const { category: initialCategory, openPicker } = route?.params || {};
   const {
     currentUser,
     parentDevices,
+    authToken,
     profile,
     canManageMedia,
     refreshDevices,
     uploadMedia,
     cancelMediaUpload,
-    isSubmitting,
   } = useAuth();
   const { pickUploadFiles } = useUploadPicker();
   const [selectedFiles, setSelectedFiles] = useState([]);
@@ -358,11 +440,15 @@ export default function UploadScreen({ navigation, route }) {
   const [activeUploadChunk, setActiveUploadChunk] = useState(0);
   const [activeUploadChunksTotal, setActiveUploadChunksTotal] = useState(0);
   const [isCancellingUpload, setIsCancellingUpload] = useState(false);
+  const [uploadStateMachineState, setUploadStateMachineState] = useState(UploadStates.INITIALIZING);
 
   // Coordinator-driven (no UploadScreen-managed NetInfo/AppState resume)
   const permissionRequestRef = useRef(false);
   const pickerOpenRef = useRef(false);
   const uploadInFlightRef = useRef(false);
+  const activeUploadKeysRef = useRef(new Set());
+  const uploadAbortControllerRef = useRef(null);
+  const uploadCancelRequestedRef = useRef(false);
   const lastProgressRef = useRef(0);
   const lastProgressAtRef = useRef(0);
   const lastProgressBytesRef = useRef(0);
@@ -377,23 +463,6 @@ export default function UploadScreen({ navigation, route }) {
   const [previewViewerIndex, setPreviewViewerIndex] = useState(0); // State for preview viewer initial index
   const isMountedRef = useRef(true);
   const [uploadFeedback, setUploadFeedback] = useState(null);
-
-
-
-
-  const machineStateToTitleWithNetwork = useCallback(
-
-    (state) => {
-      if (state === UploadStates.WAITING_FOR_NETWORK) {
-        return "Waiting for Network";
-      }
-      return machineStateToTitle(state);
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [machineStateToTitle]
-  );
-
-
 
   const isParentAccount = isParentAdminReady(currentUser);
   const loggedInChildId =
@@ -470,14 +539,22 @@ export default function UploadScreen({ navigation, route }) {
     [activeUploadMode]
   );
 
+  const machineStateToTitleWithNetwork = useCallback(
+    (state) => {
+      if (state === UploadStates.WAITING_FOR_NETWORK) {
+        return "Waiting for Network";
+      }
+      return machineStateToTitle(state);
+    },
+    [machineStateToTitle]
+  );
+
+  const syncMachineState = useCallback((nextState) => {
+    setUploadStateMachineState(nextState || UploadStates.UPLOADING);
+  }, []);
+
 
   // machineStateToTitle now derived from coordinator-backed state
-
-
-  const machinePhaseText = useCallback((state) => {
-    // Keep UploadProgressModal’s formatting (it uppercases first char and replaces underscores).
-    return String(state || "").toLowerCase();
-  }, []);
 
 
 
@@ -625,7 +702,6 @@ export default function UploadScreen({ navigation, route }) {
       handlePickFile(normalizeUploadCategory(initialCategory));
       autoPickerTriggeredRef.current = true;
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openPicker, initialCategory, handlePickFile]);
 
   const handleRemoveFile = useCallback(
@@ -694,6 +770,15 @@ export default function UploadScreen({ navigation, route }) {
       return;
     }
 
+    if (!authToken) {
+      setUploadFeedback({
+        type: "error",
+        title: "Session expired",
+        message: "Please sign in again to continue the upload.",
+      });
+      return;
+    }
+
     const permissionsGranted = await ensureUploadPermissions(category);
     if (!permissionsGranted) {
       return;
@@ -702,9 +787,19 @@ export default function UploadScreen({ navigation, route }) {
     const abortController =
       typeof AbortController !== "undefined" ? new AbortController() : null;
 
+    if (!abortController) {
+      setUploadFeedback({
+        type: "error",
+        title: "Upload Failed",
+        message: "We couldn't prepare upload cancellation controls. Please restart the app and try again.",
+      });
+      return;
+    }
+
     uploadInFlightRef.current = true;
     uploadAbortControllerRef.current = abortController;
     uploadCancelRequestedRef.current = false;
+    setUploadFeedback(null);
     activeUploadIdRef.current = null;
     activeUploadModeRef.current = "standard";
     setActiveUploadId(null);
@@ -723,7 +818,8 @@ export default function UploadScreen({ navigation, route }) {
     setIsCancellingUpload(false);
     setIsUploadStarting(true);
     setActiveUploadTotal(selectedFiles.length);
-    const totalUploadBytes = selectedFiles.reduce(
+    let preparedUploadFiles = selectedFiles;
+    let totalUploadBytes = selectedFiles.reduce(
       (sum, file) => sum + Math.max(0, Number(file.size || file.fileSize || 0)),
       0
     );
@@ -742,9 +838,76 @@ export default function UploadScreen({ navigation, route }) {
       }
 
       syncMachineState(UploadStates.INITIALIZING);
+      setUploadPhase("checking_file");
+      setUploadProgress(0.03);
+
+      const networkState = await NetInfo.fetch();
+      const isOnline = Boolean(networkState?.isConnected) && Boolean(networkState?.isInternetReachable !== false);
+      if (!isOnline) {
+        throw new Error("Unable to reach the server. Please check your internet connection and try again.");
+      }
+
+      const readinessStartedAt = Date.now();
+      const seenUploadKeys = new Set();
+      const readyFiles = [];
 
       for (let fileIndex = 0; fileIndex < selectedFiles.length; fileIndex += 1) {
-        let file = selectedFiles[fileIndex];
+        const sourceFile = selectedFiles[fileIndex];
+        const effectiveCategory = getDetectedUploadCategory(sourceFile, category);
+        const preparedFile = await prepareMediaForUpload(sourceFile, {
+          category: effectiveCategory,
+          computeSha256: false,
+        });
+
+        await assertPreparedFileReady(preparedFile, fileIndex);
+
+        const readinessKey = getUploadReadinessKey(preparedFile);
+        if (activeUploadKeysRef.current.has(readinessKey) || seenUploadKeys.has(readinessKey)) {
+          throw new Error("This file is already being uploaded.");
+        }
+
+        seenUploadKeys.add(readinessKey);
+        readyFiles.push({
+          ...preparedFile,
+          uploadReadinessKey: readinessKey,
+        });
+
+        if (__DEV__) {
+          console.log("[UploadScreen] file ready", {
+            index: fileIndex + 1,
+            name: preparedFile.name,
+            uri: preparedFile.uri,
+            size: preparedFile.size,
+            type: preparedFile.type,
+            hashReady: Boolean(preparedFile.sha256_hash),
+            hashSkippedReason: preparedFile.hashSkippedReason || "",
+          });
+        }
+      }
+
+      preparedUploadFiles = readyFiles;
+      totalUploadBytes = preparedUploadFiles.reduce(
+        (sum, file) => sum + Math.max(0, Number(file.size || file.fileSize || 0)),
+        0
+      );
+      setUploadTotalBytes(totalUploadBytes);
+      setUploadPhase("metadata_ready");
+      setUploadProgress(0.1);
+
+      for (const file of preparedUploadFiles) {
+        activeUploadKeysRef.current.add(file.uploadReadinessKey);
+      }
+
+      if (__DEV__) {
+        console.log("[UploadScreen] upload readiness complete", {
+          fileCount: preparedUploadFiles.length,
+          totalUploadBytes,
+          preparingMs: Date.now() - readinessStartedAt,
+        });
+      }
+
+      for (let fileIndex = 0; fileIndex < preparedUploadFiles.length; fileIndex += 1) {
+        let file = preparedUploadFiles[fileIndex];
         const uploadId = createUploadId();
 
 
@@ -772,7 +935,7 @@ export default function UploadScreen({ navigation, route }) {
           category: effectiveCategory,
           file: resolvedFile,
         });
-        const completedBytesBeforeFile = selectedFiles
+        const completedBytesBeforeFile = preparedUploadFiles
           .slice(0, fileIndex)
           .reduce((sum, previousFile) => sum + Math.max(0, Number(previousFile.size || previousFile.fileSize || 0)), 0);
         const currentFileSize = Math.max(0, Number(resolvedFile.size || resolvedFile.fileSize || 0));
@@ -790,7 +953,7 @@ export default function UploadScreen({ navigation, route }) {
         const completedProgress = totalUploadBytes > 0
 
           ? completedBytesBeforeFile / totalUploadBytes
-          : fileIndex / selectedFiles.length;
+          : fileIndex / preparedUploadFiles.length;
         lastProgressRef.current = completedProgress;
         lastProgressBytesRef.current = completedBytesBeforeFile;
         lastProgressAtRef.current = Date.now();
@@ -844,20 +1007,18 @@ export default function UploadScreen({ navigation, route }) {
             // State machine driving (no duplicate retry/resume logic)
             syncMachineState(UploadStates.UPLOADING);
           },
-          onProgress: ({ progress, uploadedBytes, totalBytes, uploadSpeedBps, uploadedChunks, totalChunks, phase }) => {
+          onProgress: ({ progress, totalBytes, uploadSpeedBps, uploadedChunks, totalChunks, phase }) => {
             const itemProgress = Math.max(0, Math.min(1, Number(progress) || 0));
+            const reportedPhase = phase || "uploading";
+            const stagedItemProgress = getStageProgress(reportedPhase, itemProgress);
             const reportedFileTotal = Math.max(0, Number(totalBytes || currentFileSize || 0));
-            const itemUploadedBytes = uploadedBytes !== undefined && uploadedBytes !== null
-              ? Math.max(0, Number(uploadedBytes) || 0)
-              : reportedFileTotal > 0
-                ? itemProgress * reportedFileTotal
-                : itemProgress * currentFileSize;
+            const itemUploadedBytes = stagedItemProgress * (reportedFileTotal || currentFileSize);
             const overallUploadedBytes = totalUploadBytes > 0
               ? Math.min(totalUploadBytes, completedBytesBeforeFile + itemUploadedBytes)
               : 0;
             const overallProgress = totalUploadBytes > 0
               ? overallUploadedBytes / totalUploadBytes
-              : (fileIndex + itemProgress) / selectedFiles.length;
+              : (fileIndex + stagedItemProgress) / preparedUploadFiles.length;
             const now = Date.now();
             const elapsedSeconds = Math.max(0.25, (now - lastProgressAtRef.current) / 1000);
             const deltaBytes = Math.max(0, overallUploadedBytes - lastProgressBytesRef.current);
@@ -883,16 +1044,22 @@ export default function UploadScreen({ navigation, route }) {
               setUploadProgress(overallProgress);
             }
 
-            if (phase) {
-              setUploadPhase(phase);
+            if (reportedPhase) {
+              setUploadPhase(reportedPhase);
               // Map existing upload phases into state machine states
-              if (String(phase).toLowerCase() === "retrying") {
+              if (String(reportedPhase).toLowerCase() === "retrying") {
                 syncMachineState(UploadStates.RETRYING);
-              } else if (String(phase).toLowerCase() === "resuming") {
+              } else if (String(reportedPhase).toLowerCase() === "resuming") {
                 syncMachineState(UploadStates.RESUMING);
-              } else if (String(phase).toLowerCase() === "starting") {
+              } else if (
+                ["starting", "checking_file", "metadata_ready", "creating_session", "preparing_video"].includes(
+                  String(reportedPhase).toLowerCase()
+                )
+              ) {
                 syncMachineState(UploadStates.INITIALIZING);
-              } else if (String(phase).toLowerCase() === "uploading") {
+              } else if (String(reportedPhase).toLowerCase() === "finalizing") {
+                syncMachineState(UploadStates.COMPLETING);
+              } else if (String(reportedPhase).toLowerCase() === "uploading") {
                 syncMachineState(UploadStates.UPLOADING);
               }
             }
@@ -909,7 +1076,7 @@ export default function UploadScreen({ navigation, route }) {
           : 0;
         const completedOverallProgress = totalUploadBytes > 0
           ? completedBytesAfterFile / totalUploadBytes
-          : (fileIndex + 1) / selectedFiles.length;
+          : (fileIndex + 1) / preparedUploadFiles.length;
         lastProgressRef.current = completedOverallProgress;
         lastProgressBytesRef.current = completedBytesAfterFile;
         lastProgressAtRef.current = Date.now();
@@ -924,9 +1091,9 @@ export default function UploadScreen({ navigation, route }) {
       }
 
 
-      const uploadedCount = selectedFiles.length;
+      const uploadedCount = preparedUploadFiles.length;
       const destinationTab =
-        uploadDestinationByCategory[getDetectedUploadCategory(selectedFiles[0], category)] || "Gallery";
+        uploadDestinationByCategory[getDetectedUploadCategory(preparedUploadFiles[0], category)] || "Gallery";
       setUploadFeedback({
         type: "success",
         title: "Upload complete",
@@ -937,9 +1104,9 @@ export default function UploadScreen({ navigation, route }) {
         destinationTab,
         summary: {
           total: uploadedCount,
-          images: selectedFiles.filter((file) => getDetectedUploadCategory(file, category) === "images").length,
-          videos: selectedFiles.filter((file) => getDetectedUploadCategory(file, category) === "videos").length,
-          files: selectedFiles.filter((file) => getDetectedUploadCategory(file, category) === "files").length,
+          images: preparedUploadFiles.filter((file) => getDetectedUploadCategory(file, category) === "images").length,
+          videos: preparedUploadFiles.filter((file) => getDetectedUploadCategory(file, category) === "videos").length,
+          files: preparedUploadFiles.filter((file) => getDetectedUploadCategory(file, category) === "files").length,
         },
       });
       setSelectedFiles([]);
@@ -957,6 +1124,7 @@ export default function UploadScreen({ navigation, route }) {
         // Requirement 6 & 7: Log error details and show exact backend validation message.
         const status = error.status;
         const data = error.data;
+        const mappedError = mapUploadError(error);
 
         console.error("[UploadScreen] Upload failed:", error);
         if (__DEV__) {
@@ -965,17 +1133,20 @@ export default function UploadScreen({ navigation, route }) {
           console.error(`[UploadScreen] Backend data:`, data ? JSON.stringify(data, null, 2) : "No data");
         }
 
-        // The api.js already formats validation errors into error.message
-        const backendMessage = error.message;
-
         setUploadFeedback({
           type: "error",
-          title: "Upload failed",
-          message: backendMessage || error.message,
+          title: mappedError.title || "Upload Failed",
+          message: mappedError.message || "We couldn't start uploading your video because of a temporary network issue.\n\nPlease check your internet connection and try again.",
           details: data ? JSON.stringify(data, null, 2) : error?.stack,
+          canRetry: mappedError.retryable !== false,
         });
       }
     } finally {
+      for (const file of preparedUploadFiles || []) {
+        if (file?.uploadReadinessKey) {
+          activeUploadKeysRef.current.delete(file.uploadReadinessKey);
+        }
+      }
       uploadInFlightRef.current = false;
       uploadAbortControllerRef.current = null;
       uploadCancelRequestedRef.current = false;
@@ -1007,13 +1178,14 @@ export default function UploadScreen({ navigation, route }) {
 
     isParentAccount,
     loggedInChildId,
+    authToken,
     selectedFiles,
     ensureUploadPermissions,
     category,
     selectedUploadChildId,
     selectedDeviceId,
     uploadMedia,
-    cancelMediaUpload, // Added from outer scope
+    syncMachineState,
     setUploadFeedback, // Added for consistency
   ]);
 
@@ -1269,12 +1441,13 @@ export default function UploadScreen({ navigation, route }) {
         initialIndex={previewViewerIndex}
         visible={previewViewerVisible}
         onClose={handleClosePreviewViewer}
+        authToken={authToken}
         // onDelete and other props can be passed if you want to allow deletion/sharing from this preview
       />
       <UploadProgressModal
         visible={uploadInProgress}
         progress={uploadProgress}
-        title={machineStateToTitleWithNetwork(uploadStateMachineState)}
+        title={getUploadPhaseTitle(uploadPhase) || machineStateToTitleWithNetwork(uploadStateMachineState)}
 
         fileName={activeUploadFileName}
         currentIndex={activeUploadIndex}
@@ -1285,7 +1458,7 @@ export default function UploadScreen({ navigation, route }) {
         remainingSeconds={uploadRemainingSeconds}
         uploadedBytes={uploadTransferredBytes}
         totalBytes={uploadTotalBytes}
-        phase={machinePhaseText(uploadStateMachineState)}
+        phase={uploadPhase}
         currentChunk={activeUploadChunk}
         totalChunks={activeUploadChunksTotal}
         canCancel={canShowCancelUpload}
@@ -1311,6 +1484,10 @@ export default function UploadScreen({ navigation, route }) {
         title={uploadFeedback?.title}
         message={uploadFeedback?.message}
         details={uploadFeedback?.details}
+        primaryLabel={uploadFeedback?.canRetry ? "Try Again" : "OK"}
+        secondaryLabel={uploadFeedback?.canRetry ? "Cancel" : undefined}
+        onPrimary={uploadFeedback?.canRetry ? handleUpload : closeUploadFeedback}
+        onSecondary={closeUploadFeedback}
         onClose={closeUploadFeedback}
       />
     </View>
@@ -1568,22 +1745,6 @@ const styles = StyleSheet.create({
     color: ui.ink,
     fontSize: 12,
     fontWeight: "900",
-  },
-  progressPercent: {
-    color: ui.purple,
-    fontSize: 12,
-    fontWeight: "900",
-  },
-  progressTrack: {
-    height: 8,
-    borderRadius: 6,
-    overflow: "hidden",
-    backgroundColor: "#ECE9F7",
-  },
-  progressFill: {
-    height: "100%",
-    borderRadius: 6,
-    backgroundColor: ui.purple,
   },
   progressHint: {
     marginTop: 8,

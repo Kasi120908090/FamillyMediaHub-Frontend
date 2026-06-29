@@ -145,6 +145,14 @@ export class ChunkUploader {
       }
     }
 
+    // Ensure final progress is always emitted
+    onProgress?.({
+      phase: "uploading",
+      bytesReceived: fileSize,
+      totalBytes: fileSize,
+      progress: 1,
+      uploadSpeedBps: 0,
+    });
     return { bytesReceived };
   }
 

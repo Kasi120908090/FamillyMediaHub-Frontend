@@ -30,6 +30,26 @@ export function mapUploadError(error) {
   const lower = msg.toLowerCase();
   const status = normalizeStatus(error?.status);
 
+  if (
+    lower.includes("getinfoasync") ||
+    lower.includes("expo-file-system") ||
+    lower.includes("unable to prepare file") ||
+    lower.includes("missing a file uri") ||
+    lower.includes("missing a mime type") ||
+    lower.includes("missing a file size") ||
+    lower.includes("no longer available") ||
+    lower.includes("invalid file uri") ||
+    lower.includes("inaccessible file") ||
+    lower.includes("couldn't access the selected file")
+  ) {
+    return {
+      title: "Unable to Prepare Upload",
+      message: "We couldn't access the selected file. Please choose the file again and try uploading.",
+      recoverable: true,
+      retryable: true,
+    };
+  }
+
   // Offline / network issues
   if (
     lower.includes("network request failed") ||
@@ -41,12 +61,12 @@ export function mapUploadError(error) {
     // If it looks like timeout, we allow retry.
     const isTimeout = lower.includes("timeout") || lower.includes("timed out");
     return {
-      title: isTimeout ? "Upload timed out" : "No connection",
+      title: isTimeout ? "Upload timed out" : "Upload Failed",
       message: isTimeout
-        ? "The upload connection timed out. We can retry automatically."
-        : "You're offline or your device can't reach the server. Upload will resume when you reconnect.",
+        ? "The upload connection timed out. Please check your internet connection and try again."
+        : "We couldn't start uploading your video because of a temporary network issue.\n\nPlease check your internet connection and try again.",
       recoverable: true,
-      retryable: isTimeout,
+      retryable: true,
     };
   }
 
@@ -83,9 +103,9 @@ export function mapUploadError(error) {
   if (lower.includes("checksum") && (lower.includes("mismatch") || lower.includes("invalid"))) {
     return {
       title: "Checksum mismatch",
-      message: "The file checksum didn't match what the server expected. Retrying may help.",
-      recoverable: true,
-      retryable: true,
+      message: "The file checksum didn't match what the server expected. Please choose the file again and retry.",
+      recoverable: false,
+      retryable: false,
     };
   }
 

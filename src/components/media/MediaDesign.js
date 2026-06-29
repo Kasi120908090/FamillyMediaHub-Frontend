@@ -91,7 +91,7 @@ export const getFileTone = (name = "", type = "") => {
   return { icon: "document", color: ui.purple, bg: ui.purpleSoft, label: "FILE" };
 };
 
-export const FadeInView = memo(({ children, delay = 0, style }) => {
+export const FadeInView = memo(function FadeInView({ children, delay = 0, style }) {
   const opacity = useRef(new Animated.Value(0)).current;
   const translateY = useRef(new Animated.Value(10)).current;
 
@@ -122,14 +122,15 @@ export const FadeInView = memo(({ children, delay = 0, style }) => {
 });
 
 export const SearchFilterBar = memo(
-  ({
+  function SearchFilterBar({
     value,
     onChangeText,
     onClear,
     onFilterPress,
     placeholder = "Search memories, files, and more...",
     active = false,
-  }) => (
+  }) {
+    return (
     <View style={sharedStyles.searchRow}>
       <View style={[sharedStyles.searchBox, softShadow]}>
         <Ionicons name="search" size={15} color={ui.purple} />
@@ -171,23 +172,28 @@ export const SearchFilterBar = memo(
         />
       </TouchableOpacity>
     </View>
-  )
+    );
+  }
 );
 
-export const PlayButton = memo(({ small = false }) => (
+export const PlayButton = memo(function PlayButton({ small = false }) {
+  return (
   <View style={[sharedStyles.playButton, small && sharedStyles.playButtonSmall]}>
     <Ionicons name="play" size={small ? 11 : 15} color="#FFFFFF" />
   </View>
-));
+  );
+});
 
-export const MediaBadge = memo(({ children, icon = "time-outline" }) => (
+export const MediaBadge = memo(function MediaBadge({ children, icon = "time-outline" }) {
+  return (
   <View style={sharedStyles.mediaBadge}>
     {icon ? <Ionicons name={icon} size={9} color="#FFFFFF" /> : null}
     <Text style={sharedStyles.mediaBadgeText}>{children}</Text>
   </View>
-));
+  );
+});
 
-export const FileChip = memo(({ name, type, size, compact = false }) => {
+export const FileChip = memo(function FileChip({ name, type, size, compact = false }) {
   const tone = getFileTone(name, type);
 
   return (
@@ -212,7 +218,8 @@ export const FileChip = memo(({ name, type, size, compact = false }) => {
   );
 });
 
-export const ImageTile = memo(({ uri, source, style, onPress, title, meta, children }) => (
+export const ImageTile = memo(function ImageTile({ uri, source, style, onPress, title, meta, children }) {
+  return (
   <Pressable style={[sharedStyles.imageTile, softShadow, style]} onPress={onPress}>
     <CachedImage source={source || { uri }} style={sharedStyles.tileImage} resizeMode="cover" />
     <View style={sharedStyles.tileShade} />
@@ -226,7 +233,8 @@ export const ImageTile = memo(({ uri, source, style, onPress, title, meta, child
     ) : null}
     {children}
   </Pressable>
-));
+  );
+});
 
 export const sharedStyles = StyleSheet.create({
   searchRow: {

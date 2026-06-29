@@ -1,5 +1,9 @@
-import * as FileSystem from "expo-file-system";
+// TODO:
+// Migrate this upload path to the Expo SDK 54 File/Directory API.
+// Legacy API is temporarily retained to preserve production stability.
+import * as FileSystem from "expo-file-system/legacy";
 import {
+  createAssetDedupKey,
   SUPPORTED_FILE_EXTENSIONS,
   SUPPORTED_IMAGE_EXTENSIONS,
   SUPPORTED_VIDEO_EXTENSIONS,
@@ -155,6 +159,11 @@ export const prepareMediaForUpload = async (asset = {}, options = {}) => {
     ? await computeSha256IfSafe(normalizedUri, fileSize, options.maxHashBytes || DEFAULT_MAX_HASH_BYTES)
     : { sha256Hash: firstString(asset.sha256_hash, asset.sha256Hash), skippedReason: "" };
 
+  const dedupKey = createAssetDedupKey(asset, {
+    ...asset,
+    filename: originalFileName,
+  }, fileSize);
+
   return {
     ...asset,
     preparedForUpload: true,
@@ -173,6 +182,8 @@ export const prepareMediaForUpload = async (asset = {}, options = {}) => {
     file_size: fileSize || null,
     extension,
     mediaType,
+    dedup_key: dedupKey,
+    dedupKey,
     kind: mediaType === "image" ? "photo" : mediaType || asset.kind,
     sha256Hash: hashResult.sha256Hash,
     sha256_hash: hashResult.sha256Hash,

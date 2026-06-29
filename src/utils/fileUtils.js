@@ -1,4 +1,7 @@
-import * as FileSystem from "expo-file-system";
+// TODO:
+// Migrate this upload path to the Expo SDK 54 File/Directory API.
+// Legacy API is temporarily retained to preserve production stability.
+import * as FileSystem from "expo-file-system/legacy";
 import * as MediaLibrary from "expo-media-library";
 
 const sanitizeFileName = (value) =>

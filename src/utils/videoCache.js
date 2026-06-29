@@ -78,6 +78,16 @@ const getCachedVideoUri = (uri) =>
 const getMetadataUri = (uri) =>
   uri ? `${VIDEO_CACHE_DIR}${hashString(uri)}.json` : null;
 
+const deleteCacheArtifacts = async (sourceUri) => {
+  const fileUri = getCachedVideoUri(sourceUri);
+  const metadataUri = getMetadataUri(sourceUri);
+
+  await Promise.all([
+    fileUri ? FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {}) : Promise.resolve(),
+    metadataUri ? FileSystem.deleteAsync(metadataUri, { idempotent: true }).catch(() => {}) : Promise.resolve(),
+  ]);
+};
+
 const ensureCacheDir = async () => {
   if (!FileSystem.cacheDirectory) {
     return false;
@@ -242,9 +252,10 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote =
     stats.misses += 1;
 
     const fileUri = getCachedVideoUri(sourceUri);
-    const downloadStartedAt = now();
+    let slotAcquired = false;
 
     await enqueueDownloadSlot();
+    slotAcquired = true;
 
     try {
       const downloadStartedInnerAt = now();
@@ -252,9 +263,6 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote =
         FileSystem.downloadAsync(sourceUri, fileUri)
       );
       const downloadMs = now() - downloadStartedInnerAt;
-
-      // Release concurrency slot as soon as the network download completes.
-      releaseDownloadSlot();
 
       const downloadedInfo = await FileSystem.getInfoAsync(result?.uri || fileUri, { size: true });
       if (!downloadedInfo.exists || Number(downloadedInfo.size || 0) <= 0) {
@@ -276,8 +284,12 @@ export const prepareCachedVideoUri = async (sourceUri, { onMetric, cacheRemote =
         onMetric
       );
     } catch (error) {
-      await FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+      await deleteCacheArtifacts(sourceUri);
       throw error;
+    } finally {
+      if (slotAcquired) {
+        releaseDownloadSlot();
+      }
     }
   })()
     .catch((error) =>

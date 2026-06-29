@@ -96,11 +96,42 @@ export default function VideoPlayer({
   useEffect(() => {
     return () => {
       try {
+        // Stop all JS-side timers/subscriptions first.
         clearTimeout(retryTimerRef.current);
-        player.pause();
+        clearTimeout(hideControlsTimerRef.current);
+
+        // Pause first to stop decoder work.
+        player.pause?.();
+
+        // expo-video / VideoView player instances vary by version.
+        // Try the strongest available teardown methods to avoid native leaks.
+        if (typeof player.unload === "function") {
+          player.unload();
+        } else if (typeof player.stop === "function") {
+          player.stop();
+        } else if (typeof player.dispose === "function") {
+          player.dispose();
+        }
+
+        // Always attempt to break the pipeline.
+        // Some expo-video versions don't fully release decoder resources on pause/unmount.
+        if (typeof player.replaceAsync === "function") {
+          player
+            .replaceAsync(null)
+            .catch(() => {})
+            .finally(() => {});
+        }
+
+        // Break refs to allow GC.
+        lastProgressRef.current = { currentTime: 0, duration: 0 };
+        playbackRequestedRef.current = false;
+        initialSeekAppliedRef.current = false;
+        playbackEndEmittedRef.current = false;
+        retryAttemptsRef.current = 0;
       } catch {
         // Ignore player teardown races.
       }
+
       console.log("[PLAYER_DESTROYED]");
     };
   }, [player]);
@@ -183,10 +214,17 @@ export default function VideoPlayer({
       lastProgressRef.current = nextProgress;
 
       // Avoid setState storms: throttle React updates to the UI layer.
-      // Still report progress to parent at the same rate (caller can also throttle).
-      onPlaybackProgress?.(nextProgress);
-
       const now = Date.now();
+
+      // Avoid pushing progress to parents on every timeUpdate.
+      // This prevents cascading rerenders and additional JS churn which can amplify memory pressure.
+      const shouldReportNow =
+        !lastProgressRef.current.__lastUiUpdateAt ||
+        now - lastProgressRef.current.__lastUiUpdateAt >= 250;
+
+      if (shouldReportNow) {
+        onPlaybackProgress?.(nextProgress);
+      }
       // 250ms max UI update rate
       if (!lastProgressRef.current.__lastUiUpdateAt) {
         lastProgressRef.current.__lastUiUpdateAt = 0;

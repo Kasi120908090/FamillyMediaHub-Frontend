@@ -9,7 +9,9 @@ export default function ErrorModal({
   message,
   details,
   primaryLabel = "OK",
+  secondaryLabel,
   onPrimary,
+  onSecondary,
   onClose,
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -39,6 +41,11 @@ export default function ErrorModal({
       <TouchableOpacity style={styles.button} onPress={onPrimary || onClose} activeOpacity={0.9}>
         <Text style={styles.buttonText}>{primaryLabel}</Text>
       </TouchableOpacity>
+      {secondaryLabel ? (
+        <TouchableOpacity style={styles.secondaryButton} onPress={onSecondary || onClose} activeOpacity={0.9}>
+          <Text style={styles.secondaryButtonText}>{secondaryLabel}</Text>
+        </TouchableOpacity>
+      ) : null}
     </BaseModal>
   );
 }
@@ -106,6 +113,21 @@ const styles = StyleSheet.create({
   },
   buttonText: {
     color: "#FFFFFF",
+    fontSize: 15,
+    fontWeight: "900",
+  },
+  secondaryButton: {
+    marginTop: 10,
+    minHeight: 48,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#D1D5DB",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  secondaryButtonText: {
+    color: "#374151",
     fontSize: 15,
     fontWeight: "900",
   },

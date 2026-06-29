@@ -196,6 +196,7 @@ export default class UploadCoordinator {
 
     await this.persistence.saveActiveSession({
       uploadId: activeItem.uploadId,
+      // uploadId is the critical piece for resume, so ensure it's here.
       dedupeKey: activeItem.dedupeKey,
       updatedAt: Date.now(),
     });
@@ -203,6 +204,7 @@ export default class UploadCoordinator {
     await this.persistence.saveRecoveryContext({
       uploadStateMachineState: this.uploadStateMachine?.getState?.(),
       activeUploadId: activeItem.uploadId,
+      uploadId: activeItem.uploadId, // Explicitly save uploadId for recovery
       activeUploadItemDedupeKey: activeItem.dedupeKey,
       file: activeItem.file,
       fileSize: activeItem.fileSize,
@@ -261,12 +263,15 @@ export default class UploadCoordinator {
 
       await VideoUploadService.uploadMedia(cleanPayload, await this._resolveToken(), {
         signal: this.activeAbortController.signal,
-        onUploadStart: ({ uploadId: startedUploadId, mode, totalChunks }) => {
-          // VideoUploadService currently passes { uploadId } in init response; upload_id is internal.
-          // Keep both shapes.
-          serverUploadId = startedUploadId || startedUploadId || startedUploadId || uploadId;
+        onUploadStart: async ({ uploadId: startedUploadId, mode, totalChunks }) => {
+          serverUploadId = startedUploadId || uploadId;
           if (serverUploadId) {
             item.uploadId = serverUploadId;
+            // Persist the uploadId back to the queue immediately.
+            // This is critical for resuming correctly if the app closes.
+            await this.queue.updateItem(item.dedupeKey, { uploadId: serverUploadId });
+            // Also persist the recovery context now that we have the ID.
+            await this._persistRecoveryContext();
           }
           this.uploadStateMachine?.transition?.(UploadStates.UPLOADING);
           this._emit({
@@ -278,12 +283,14 @@ export default class UploadCoordinator {
         },
         onProgress: ({ progress, phase, uploadedChunks, totalChunks, uploadedBytes, totalBytes, uploadSpeedBps }) => {
           const p = Math.max(0, Math.min(1, Number(progress) || 0));
-          this.queue.updateProgress(item.dedupeKey, {
-            progress: p,
-            uploadedChunks: uploadedChunks ?? item.uploadedChunks,
-            totalChunks: totalChunks ?? item.totalChunks,
-            fileSize: totalBytes ?? item.fileSize,
-          }).catch(() => {});
+          this.queue
+            .updateProgress(item.dedupeKey, {
+              progress: p,
+              uploadedChunks: uploadedChunks ?? item.uploadedChunks,
+              totalChunks: totalChunks ?? item.totalChunks,
+              fileSize: totalBytes ?? item.fileSize,
+            })
+            .catch(() => {});
 
           // Update UI
           if (phase) {
@@ -314,7 +321,10 @@ export default class UploadCoordinator {
       this.uploadStateMachine?.transition?.(UploadStates.COMPLETING);
       this.uploadStateMachine?.transition?.(UploadStates.COMPLETE);
 
-      await this.queue.markCompleted(item.dedupeKey, { uploadId: item.uploadId || serverUploadId, progress: 1 });
+      await this.queue.markCompleted(item.dedupeKey, {
+        uploadId: item.uploadId || serverUploadId,
+        progress: 1,
+      });
       this._emit({ type: "completed", dedupeKey: item.dedupeKey });
     } catch (error) {
       const mapped = mapUploadError(error);
@@ -342,6 +352,7 @@ export default class UploadCoordinator {
       // IMPORTANT: do not stop remaining uploads.
     } finally {
       await this._persistRecoveryContext().catch(() => {});
+      this.activeDedupeKey = null;
     }
   }
 
@@ -375,4 +386,3 @@ export default class UploadCoordinator {
     this.isInitialized = false;
   }
 }
-

@@ -11,6 +11,7 @@ import { resolveNullableFileSize } from "../utils/backupFileInfo";
 import { mediaTypeResolver } from "./media/MediaTypeResolver";
 import { prepareMediaForUpload } from "../utils/mediaPreparation";
 import { createBackupLogger } from "../utils/backupLogger";
+import { createAssetDedupKey } from "../utils/mediaConstants";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
 const LAST_PERMISSION_TYPE_KEY = "@family-media-hub/backup-autosync-last-limited-type";
@@ -87,32 +88,6 @@ const createAutoBackupId = (asset, fileSize) =>
       asset.modificationTime || asset.creationTime || 0,
     ].join("|")
   )}`;
-
-const createAssetDedupKey = (asset, info, fileSize) => {
-  const explicitId = [asset?.id, info?.id, asset?.localIdentifier, info?.localIdentifier].find(Boolean);
-  const uri = [info?.localUri, info?.uri, asset?.uri, asset?.localUri].find(Boolean);
-  const filePath = [info?.filePath, asset?.filePath, info?.filepath, asset?.filepath].find(Boolean);
-  const fileName = getAssetFileName(asset, info);
-  const timestamp = asset?.modificationTime || asset?.creationTime || info?.modificationTime || info?.creationTime || 0;
-
-  if (explicitId) {
-    return `id:${String(explicitId)}`;
-  }
-
-  if (uri) {
-    return `uri:${String(uri)}`;
-  }
-
-  if (filePath) {
-    return `path:${String(filePath)}`;
-  }
-
-  if (fileName) {
-    return `name:${String(fileName)}:${String(timestamp)}:${String(fileSize || 0)}`;
-  }
-
-  return `fallback:${String(timestamp)}:${String(fileSize || 0)}`;
-};
 
 const getMimeType = (asset) => {
   if (asset.mediaType === "video") {
@@ -197,8 +172,9 @@ const mergeSettings = (settings) => ({
 });
 
 const isAutoSyncEnabled = async (settings) => {
+  const meta = await backupQueueMetaStore.get();
   const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
-  return Boolean(resolvedSettings.enabled) && !stopRequested;
+  return Boolean(resolvedSettings.enabled) && !meta?.stop_requested;
 };
 
 const getStopResult = (reason = STOPPED_REASON) => ({
@@ -551,6 +527,7 @@ export const backupAutoSyncService = {
         last_autosync_running: false,
         last_autosync_phase: "stopped",
         last_autosync_error: "",
+        stop_requested: true,
       });
     }
 
@@ -559,6 +536,7 @@ export const backupAutoSyncService = {
       await backupQueueMetaStore.merge({
         last_autosync_phase: "idle",
         last_autosync_error: "",
+        stop_requested: false,
       });
     }
 
@@ -583,6 +561,7 @@ export const backupAutoSyncService = {
       last_autosync_phase: "stopped",
       last_autosync_error: "",
       last_autosync_scan_error: "",
+      stop_requested: true,
     });
 
     return { stopped: true, skippedReason: STOPPED_REASON };
@@ -590,6 +569,9 @@ export const backupAutoSyncService = {
 
   startNow: async () => {
     stopRequested = false;
+    await backupQueueMetaStore.merge({
+      stop_requested: false,
+    });
     const nextSettings = await backupAutoSyncService.updateSettings({ enabled: true });
     return nextSettings;
   },
@@ -598,11 +580,12 @@ export const backupAutoSyncService = {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
 
-    if (!resolvedSettings.enabled || stopRequested) {
+    if (!resolvedSettings.enabled || meta?.stop_requested) {
       await backupQueueMetaStore.merge({
         last_autosync_scan_error: "",
         last_autosync_phase: "stopped",
         last_autosync_running: false,
+        stop_requested: true,
       });
       return getStopResult();
     }
@@ -631,15 +614,15 @@ export const backupAutoSyncService = {
 
     await backupQueueStore.init();
     const allQueued = await backupQueueStore.getAll();
-    const activeStatuses = [
-      BACKUP_QUEUE_STATUS.PENDING,
-      BACKUP_QUEUE_STATUS.UPLOADING,
-      BACKUP_QUEUE_STATUS.COMPLETE,
-    ];
-    const activeQueuedIds = new Set(
-      allQueued.filter((i) => activeStatuses.includes(i.status)).map((i) => i.id)
-    );
-    const queuedMap = new Map(allQueued.map((i) => [i.id, i]));
+    const queuedDedupKeys = new Set();
+    const queuedMapById = new Map();
+
+    for (const item of allQueued) {
+      queuedMapById.set(item.id, item);
+      if (item.dedup_key) {
+        queuedDedupKeys.add(item.dedup_key);
+      }
+    }
 
     const newAssets = [];
     const migrationPromises = [];
@@ -649,8 +632,8 @@ export const backupAutoSyncService = {
         return getStopResult();
       }
 
-      const existing = queuedMap.get(asset.id);
-      if (!activeQueuedIds.has(asset.id)) {
+      const existing = queuedMapById.get(asset.id);
+      if (!queuedDedupKeys.has(asset.dedup_key)) {
         newAssets.push(asset);
       } else if (existing) {
         const updates = {};
@@ -697,14 +680,13 @@ export const backupAutoSyncService = {
   runOnce: async ({ token, deviceId, childId, settings, onProgress } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
 
-    if (!resolvedSettings.enabled || stopRequested || !token || !deviceId || isRunning) {
-      return { skipped: true, skippedReason: !resolvedSettings.enabled || stopRequested ? STOPPED_REASON : undefined };
+    const meta = await backupQueueMetaStore.get();
+    if (!resolvedSettings.enabled || meta?.stop_requested || !token || !deviceId || meta?.last_autosync_running) {
+      return { skipped: true, skippedReason: !resolvedSettings.enabled || meta?.stop_requested ? STOPPED_REASON : undefined };
     }
 
-    stopRequested = false;
-    isRunning = true;
-
     try {
+      // Set the persistent running flag
       await backupQueueMetaStore.merge({
         last_autosync_running: true,
         last_autosync_phase: "checking_server",
@@ -791,11 +773,13 @@ export const backupAutoSyncService = {
         completed,
       };
     } catch (error) {
-      const stopped = error?.message === STOPPED_REASON || stopRequested;
+      const meta = await backupQueueMetaStore.get();
+      const stopped = error?.message === STOPPED_REASON || meta?.stop_requested;
+
 
       await backupQueueMetaStore.merge({
         last_autosync_error: stopped ? "" : error?.message || "Auto sync failed",
-        last_autosync_phase: stopped ? "stopped" : "failed",
+        last_autosync_phase: stopped ? "stopped" : "failed", // Keep failed state for debugging
         last_autosync_running: false,
       });
 
@@ -805,7 +789,10 @@ export const backupAutoSyncService = {
 
       throw error;
     } finally {
-      isRunning = false;
+      // Always ensure the running flag is cleared, even on unexpected errors
+      await backupQueueMetaStore.merge({
+        last_autosync_running: false,
+      });
     }
   },
 
@@ -813,7 +800,7 @@ export const backupAutoSyncService = {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
 
-    if (!resolvedSettings.enabled || stopRequested) {
+    if (!resolvedSettings.enabled || meta?.stop_requested) {
       return {
         ...getStopResult(),
         permissionError: false,
@@ -851,7 +838,15 @@ export const backupAutoSyncService = {
 
       await backupQueueStore.init();
       const allQueued = await backupQueueStore.getAll();
-      const queuedMap = new Map(allQueued.map((item) => [item.id, item]));
+      const queuedDedupKeys = new Set();
+      const queuedMapById = new Map();
+
+      for (const item of allQueued) {
+        queuedMapById.set(item.id, item);
+        if (item.dedup_key) {
+          queuedDedupKeys.add(item.dedup_key);
+        }
+      }
 
       const newAssets = [];
       const migrationPromises = [];
@@ -864,8 +859,8 @@ export const backupAutoSyncService = {
           };
         }
 
-        const existing = queuedMap.get(asset.id);
-        if (!existing) {
+        const existing = queuedMapById.get(asset.id);
+        if (!queuedDedupKeys.has(asset.dedup_key)) {
           newAssets.push(asset);
         } else {
           const updates = {};
@@ -918,14 +913,15 @@ export const backupAutoSyncService = {
         stats: typeStats,
       };
     } catch (error) {
-      const stopped = error?.message === STOPPED_REASON || stopRequested;
       const isPermissionError = String(error?.message || "").toLowerCase().includes("permission");
+      const stopped = meta?.stop_requested || error?.message === STOPPED_REASON;
 
       await backupQueueMetaStore.merge({
         last_autosync_scan_error: stopped ? "" : error?.message || "Manual scan failed",
         last_autosync_phase: stopped ? "stopped" : undefined,
         last_autosync_running: false,
       });
+
 
       return {
         queued: [],
@@ -939,7 +935,8 @@ export const backupAutoSyncService = {
 
   isEnabled: async () => {
     const settings = await backupAutoSyncService.getSettings();
-    return Boolean(settings.enabled) && !stopRequested;
+    const meta = await backupQueueMetaStore.get();
+    return Boolean(settings.enabled) && !meta?.stop_requested;
   },
 
   getPermissionStatus: async () => {
