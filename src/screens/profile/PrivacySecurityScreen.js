@@ -42,9 +42,8 @@ export default function PrivacySecurityScreen({ navigation, onOpenMenu }) {
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <AppHeader
         title="Privacy & Security"
-        showBackButton={true}
-        navigation={navigation}
-        navigateTo="Profile"
+        onMenuPress={onOpenMenu}
+        onProfilePress={() => navigation.navigate("Profile")}
       />
 
       <ScrollView showsVerticalScrollIndicator={false}>

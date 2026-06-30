@@ -246,7 +246,7 @@ export const sharedStyles = StyleSheet.create({
   },
   searchBox: {
     flex: 1,
-    minHeight: 42,
+    height: 44,
     borderRadius: 11,
     backgroundColor: "#FFFFFF",
     borderWidth: 1,
@@ -264,7 +264,7 @@ export const sharedStyles = StyleSheet.create({
     paddingVertical: 0,
   },
   filterPill: {
-    minHeight: 42,
+    height: 44,
     borderRadius: 11,
     backgroundColor: "#FFFFFF",
     borderWidth: 1,

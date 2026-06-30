@@ -494,13 +494,11 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <AppHeader
-        title="Files"
-        onOpenMenu={onOpenMenu}
-        rightContent={
-          <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
-            <ThemedAvatar uri={viewerProfile?.image} name={viewerProfile?.name} style={styles.avatar} />
-          </TouchableOpacity>
-        }
+        title="Documents & Files"
+        onMenuPress={onOpenMenu}
+        onProfilePress={() => navigation.navigate("Profile")}
+        avatarUri={viewerProfile?.image}
+        avatarName={viewerProfile?.name}
       />
 
       <SearchFilterBar
@@ -658,11 +656,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: ui.bg,
-  },
-  avatar: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
   },
   searchRow: {
     flexDirection: "row",

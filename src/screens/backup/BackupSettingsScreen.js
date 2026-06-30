@@ -5,6 +5,7 @@ import {
   InteractionManager,
   Modal,
   ScrollView,
+  Platform,
   StyleSheet,
   Switch,
   Text,
@@ -15,6 +16,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
+import AppHeader from "../../components/navigation/AppHeader";
 import { useAuth } from "../../hooks/useAuth";
 import { useProfile } from "../../context/ProfileContext";
 import { backupAutoSyncService } from "../../services/backupAutoSyncService";
@@ -614,40 +616,19 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         : `Last backup: ${formatLastBackup(snapshot.meta?.last_autosync_at)}`;
 
   return (
-    <View style={styles.container}>{
-      !settings ? (
+    <View style={[styles.container, { backgroundColor: "#FFFFFF" }]}>
+      {!settings ? (
         <View style={styles.loadingContainer}><ActivityIndicator size="large" color="#5B3FFF" /></View>
       ) : (
       <>
+      <AppHeader
+        title="Backup & Sync"
+        onMenuPress={onOpenMenu ? onOpenMenu : () => navigation.goBack()}
+        onProfilePress={() => navigation.navigate("Profile")}
+        avatarUri={viewerProfile.image}
+        avatarName={viewerProfile.name}
+      />
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        <View style={styles.header}>
-          <TouchableOpacity
-            style={styles.headerButton}
-            onPress={() => (onOpenMenu ? onOpenMenu() : navigation.goBack())}
-          >
-            <Ionicons name="menu" size={19} color="#5B3FFF" />
-          </TouchableOpacity>
-
-          <View style={styles.brand}>
-            <View style={styles.logoBox}>
-              <Ionicons name="home" size={16} color="#fff" />
-            </View>
-            <Text style={styles.headerTitle}>Family Media Hub</Text>
-            <Ionicons name="add" size={16} color="#5B3FFF" />
-          </View>
-
-          <View style={styles.headerRight}>
-            <TouchableOpacity style={styles.headerButton} onPress={() => navigation.navigate("Notifications")}>
-              <Ionicons name="notifications-outline" size={20} color="#5B3FFF" />
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => navigation.navigate("Profile")}>
-              <ThemedAvatar uri={viewerProfile.image} name={viewerProfile.name} style={styles.avatar} />
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        <Text style={styles.pageTitle}>Backup Settings</Text>
-
         <View style={styles.introCard}>
           <View style={styles.shieldIcon}>
             <Ionicons name={isAutoSyncEnabled ? "shield" : "pause"} size={18} color="#FFFFFF" />
@@ -909,6 +890,7 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: "#FFFFFF",
+    paddingBottom: Platform.OS === "ios" ? 40 : 90,
   },
   loadingContainer: {
     flex: 1,
@@ -916,7 +898,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   content: {
-    paddingTop: spacing.xxl,
+    paddingTop: spacing.md,
     paddingBottom: spacing.xxl,
   },
   header: {

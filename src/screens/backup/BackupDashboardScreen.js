@@ -10,13 +10,14 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
+import AppHeader from "../../components/navigation/AppHeader";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import { getMediaUri } from "../../utils/media";
 import { useAuth } from "../../hooks/useAuth";
 import { useProfile } from "../../context/ProfileContext";
 import { backupService } from "../../services/backupService";
 import { BackupQueueManager } from "../../services/backup";
+import { backupQueueStore } from "../../services/backupQueueStore";
 
 const formatBytes = (bytes = 0) => {
   if (bytes === null || bytes === undefined) {
@@ -95,6 +96,7 @@ const getPreviewSource = (item, token) => {
   return { uri };
 };
 
+
 const getBackupItemIdentity = (item = {}) => {
   const candidates = [
     item.id,
@@ -109,28 +111,38 @@ const getBackupItemIdentity = (item = {}) => {
   return String(candidates.find(Boolean) || "");
 };
 
-const dedupeBackupItems = (items = []) => {
-  const seen = new Set();
+  
 
-  return (Array.isArray(items) ? items : []).filter((item) => {
-    const identity = getBackupItemIdentity(item);
-    if (!identity || seen.has(identity)) {
-      return false;
-    }
 
-    seen.add(identity);
-    return true;
-  });
-};
+
 
 export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
   const { authToken } = useAuth();
   const { viewerProfile } = useProfile();
-  const [snapshot, setSnapshot] = useState({ items: [], meta: {}, storageType: "pending" });
+  const [meta, setMeta] = useState({});
+  const [recentItems, setRecentItems] = useState([]);
+  const [activeQueueItems, setActiveQueueItems] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
-  const [backupItems, setBackupItems] = useState([]);
   const [serverOnline, setServerOnline] = useState(null);
   const queueManager = useMemo(() => new BackupQueueManager(), []);
+
+  const [queueStats, setQueueStats] = useState({
+    completedImages: 0,
+    completedVideos: 0,
+    pending: 0,
+    uploading: 0,
+    verifying: 0,
+    failed: 0,
+    retrying: 0,
+    totalImages: 0,
+    totalVideos: 0,
+    totalFiles: 0,
+    uploadedBytes: 0,
+    totalBytes: 0,
+    totalProgressPercent: 0,
+    queueHealth: "HEALTHY",
+  });
+
 
   // Use a ref to hold the auth token to avoid making it a dependency of useEffect
   const authTokenRef = useRef(authToken);
@@ -140,129 +152,89 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
 
   useEffect(() => {
     let isCancelled = false;
-    let intervalId;
     const abortController = new AbortController();
 
-    const refreshBackupState = async () => {
-      if (isCancelled) return;
-
-      // Always get the latest queue snapshot
-      const nextSnapshot = await backupService.getQueueSnapshot();
-      if (!isCancelled) {
-        setSnapshot(nextSnapshot);
-      }
-
-      const currentToken = authTokenRef.current;
-      if (!currentToken) {
-        setServerOnline(null);
-        setBackupItems([]);
-        setIsLoading(false);
-        return;
-      }
-
+    const loadServerMeta = async () => {
       try {
-        await backupService.checkHealth(currentToken, { signal: abortController.signal });
-        const items = await backupService.listBackups(currentToken, { signal: abortController.signal });
+        await backupQueueStore.init();
+
+        // Prime stats from SQLite immediately (event-driven thereafter)
+        const nextStats = await backupQueueStore.getQueueStats();
         if (!isCancelled) {
-          setServerOnline(true);
-          setBackupItems(items);
+          setQueueStats(nextStats);
+        }
+
+        // Server calls are only for non-stat metadata/health display.
+        const token = authTokenRef.current;
+        if (!token) {
+          if (!isCancelled) setServerOnline(null);
+          return;
+        }
+
+        await backupService.checkHealth(token, { signal: abortController.signal });
+        if (!isCancelled) setServerOnline(true);
+
+        // Fetch only what's needed for the UI lists, not the entire queue.
+        const [nextMeta, nextRecent, nextActive] = await Promise.all([
+          backupQueueStore.getMeta(),
+          backupQueueStore.getRecent(6),
+          backupQueueStore.getActive(8),
+        ]);
+        if (!isCancelled) {
+          setMeta(nextMeta);
+          setRecentItems(nextRecent);
+          setActiveQueueItems(nextActive);
         }
       } catch (error) {
-        if (error.name !== 'AbortError' && !isCancelled) {
-          setServerOnline(false);
+        if (!isCancelled) {
+          setServerOnline(error?.name === "AbortError" ? null : false);
         }
       } finally {
-        if (!isCancelled) {
-          setIsLoading(false);
-        }
+        if (!isCancelled) setIsLoading(false);
       }
     };
 
     const task = InteractionManager.runAfterInteractions(() => {
-      if (isCancelled) return;
-      refreshBackupState().catch(() => {});
-      intervalId = setInterval(refreshBackupState, 5000);
+      loadServerMeta().catch(() => {});
     });
 
     return () => {
       isCancelled = true;
       abortController.abort();
       task.cancel();
-      if (intervalId) {
-        clearInterval(intervalId);
+    };
+  }, []);
+
+  // Event-driven queue statistics refresh (no polling)
+  useEffect(() => {
+    let isCancelled = false;
+
+    const refreshLists = async () => {
+      if (isCancelled) return;
+      try {
+        const [nextStats, nextRecent, nextActive] = await Promise.all([
+          backupQueueStore.getQueueStats(),
+          backupQueueStore.getRecent(6),
+          backupQueueStore.getActive(8),
+        ]);
+        if (!isCancelled) {
+          setQueueStats(nextStats);
+          setRecentItems(nextRecent);
+          setActiveQueueItems(nextActive);
+        }
+      } catch {
+        // ignore
       }
     };
-  }, []); // Empty dependency array ensures this effect runs only once on mount
 
-  const unifiedItems = useMemo(() => {
-    const all = [...(snapshot.items || []), ...backupItems];
-    return dedupeBackupItems(all);
-  }, [backupItems, snapshot.items]);
+    const unsubscribe = backupQueueStore.onQueueChanged(refreshLists);
 
-  const stats = useMemo(() => {
-    const totals = {
-      photo: { count: 0, bytes: 0 },
-      video: { count: 0, bytes: 0 },
-      file: { count: 0, bytes: 0 },
+    return () => {
+      isCancelled = true;
+      unsubscribe?.();
     };
+  }, []);
 
-    // Calculate totals using a combination of server items and local items
-    const uniqueItems = unifiedItems;
-
-    for (const item of uniqueItems) {
-      const kind = getFileKind(item);
-      totals[kind].count += 1;
-      totals[kind].bytes += Number(item.file_size || 0);
-    }
-
-    const totalBytes = totals.photo.bytes + totals.video.bytes + totals.file.bytes;
-    const queuedBytes = (snapshot.items || []).reduce(
-      (sum, item) => sum + Number(item.file_size || 0),
-      0
-    );
-    const uploadedBytes = (snapshot.items || []).reduce(
-      (sum, item) => sum + Math.min(Number(item.bytes_received || 0), Number(item.file_size || 0)),
-      0
-    );
-    const queue = {
-      pending: 0,
-      uploading: 0,
-      complete: 0,
-      failed: 0,
-    };
-
-    for (const item of snapshot.items || []) {
-      const status = String(item.status || "").toUpperCase();
-
-      if (status === "COMPLETE") {
-        queue.complete += 1;
-      } else if (status === "FAILED") {
-        queue.failed += 1;
-      } else if (status === "UPLOADING") {
-        queue.uploading += 1;
-      } else {
-        queue.pending += 1;
-      }
-    }
-
-    return {
-      ...totals,
-      queue,
-      totalBytes,
-      uploadedBytes,
-      uploadPercent: queuedBytes ? Math.min(100, Math.round((uploadedBytes / queuedBytes) * 100)) : 0,
-      totalCount: uniqueItems.length,
-    };
-  }, [backupItems, snapshot.items]);
-
-  const recentItems = useMemo(() => unifiedItems.slice(0, 6), [unifiedItems]);
-  const activeQueueItems = useMemo(
-    () =>
-      (snapshot.items || [])
-        .filter((item) => ["PENDING", "UPLOADING", "FAILED", "PAUSED"].includes(String(item.status || "").toUpperCase()))
-        .slice(0, 8),
-    [snapshot.items]
-  );
 
   const handleQueueAction = useCallback(
     async (action, item) => {
@@ -274,44 +246,24 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
         await queueManager.cancel(item.id);
       }
 
-      // The polling interval will refresh the state, no need for an immediate manual refresh.
+      // UI will refresh via the onQueueChanged listener.
     },
     [queueManager]
   );
 
+
   return (
     <View style={styles.container}>
-      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        <View style={styles.header}>
-          <TouchableOpacity
-            style={styles.headerButton}
-            onPress={() => (onOpenMenu ? onOpenMenu() : navigation.goBack())}
-          >
-            <Ionicons name="menu" size={19} color="#5B3FFF" />
-          </TouchableOpacity>
-
-          <View style={styles.brand}>
-            <View style={styles.logoBox}>
-              <Ionicons name="home" size={16} color="#fff" />
-            </View>
-            <Text style={styles.headerTitle}>Family Media Hub</Text>
-            <Ionicons name="add" size={16} color="#5B3FFF" />
-          </View>
-
-          <View style={styles.headerRight}>
-            <TouchableOpacity style={styles.headerButton} onPress={() => navigation.navigate("Notifications")}>
-              <Ionicons
-                name={serverOnline === false ? "cloud-offline-outline" : "notifications-outline"}
-                size={20}
-                color={serverOnline === false ? "#EF4444" : "#5B3FFF"}
-              />
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => navigation.navigate("Profile")}>
-              <ThemedAvatar uri={viewerProfile.image} name={viewerProfile.name} style={styles.avatar} />
-            </TouchableOpacity>
-          </View>
-        </View>
-
+      <AppHeader
+        title="Backup Dashboard"
+        onMenuPress={onOpenMenu ? onOpenMenu : () => navigation.goBack()}
+        onProfilePress={() => navigation.navigate("Profile")}
+        avatarUri={viewerProfile.image}
+        avatarName={viewerProfile.name}
+      />
+      <ScrollView
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}>
         <View style={styles.storageCard}>
           <View style={styles.mediaFolderIcon}>
             <Ionicons name="folder-outline" size={28} color="#5B3FFF" />
@@ -322,12 +274,12 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
             <View style={styles.usageRow}>
               <Ionicons name="server-outline" size={13} color="#5B3FFF" />
               <Text style={styles.usageText}>
-                {formatBytes(stats.totalBytes)} backed up across {stats.totalCount.toLocaleString()} files
+                {formatBytes(queueStats.totalBytes)} backed up across {queueStats.totalFiles.toLocaleString()} files
               </Text>
-              <Text style={styles.usagePercent}>{stats.uploadPercent}% synced</Text>
+              <Text style={styles.usagePercent}>{queueStats.totalProgressPercent}% synced</Text>
             </View>
             <View style={styles.progressTrack}>
-              <View style={[styles.progressFill, { width: `${stats.uploadPercent}%` }]} />
+              <View style={[styles.progressFill, { width: `${queueStats.totalProgressPercent}%` }]} />
             </View>
           </View>
         </View>
@@ -336,25 +288,26 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
           <CategoryTile
             icon="image-outline"
             title="Photos"
-            count={stats.photo.count}
-            bytes={stats.photo.bytes}
+            count={queueStats.completedImages}
+            bytes={0}
             onPress={() => navigation.jumpTo("Gallery", { mediaTab: "Images" })}
           />
           <CategoryTile
             icon="videocam-outline"
             title="Videos"
-            count={stats.video.count}
-            bytes={stats.video.bytes}
+            count={queueStats.completedVideos}
+            bytes={0}
             onPress={() => navigation.jumpTo("Gallery", { mediaTab: "Videos" })}
           />
           <CategoryTile
             icon="document-text-outline"
             title="Files"
-            count={stats.file.count}
-            bytes={stats.file.bytes}
+            count={Math.max(0, queueStats.totalFiles - queueStats.totalImages - queueStats.totalVideos)}
+            bytes={0}
             onPress={() => navigation.jumpTo("Gallery", { mediaTab: "Files" })}
           />
         </View>
+
 
         {isLoading && (
           <View style={styles.loadingContainer}>
@@ -428,12 +381,45 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
 
         <SectionHeader title="Auto Sync Status" action={serverOnline === false ? "Offline" : "Live"} />
         <View style={styles.folderList}>
-          <StatusRow icon="sync" title="Current phase" value={String(snapshot.meta?.last_autosync_phase || "idle").replace(/_/g, " ")} />
-          <StatusRow icon="scan-outline" title="Last scan" value={`${snapshot.meta?.last_autosync_scan_count || 0} files`} />
-          <StatusRow icon="cloud-upload-outline" title="Queue" value={`${stats.queue.uploading} uploading, ${stats.queue.pending} pending`} />
-          <StatusRow icon="checkmark-circle-outline" title="Complete" value={`${stats.queue.complete} files`} />
-          <StatusRow icon="alert-circle-outline" title="Failed" value={`${stats.queue.failed} files`} danger={stats.queue.failed > 0} />
+          <StatusRow
+            icon="sync"
+            title="Current phase"
+            value={String(meta?.last_autosync_phase || "idle").replace(/_/g, " ")}
+          />
+          <StatusRow
+            icon="scan-outline"
+            title="Last scan"
+            value={`${meta?.last_autosync_scan_count || 0} files`}
+          />
+          <StatusRow
+            icon="cloud-upload-outline"
+            title="Queue"
+            value={`${queueStats.uploading} uploading, ${queueStats.pending} pending`}
+          />
+          <StatusRow
+            icon="checkmark-circle-outline"
+            title="Completed"
+            value={`${queueStats.completedImages + queueStats.completedVideos} files`}
+          />
+          <StatusRow
+            icon="scan-circle-outline"
+            title="Verifying"
+            value={`${queueStats.verifying} files`}
+          />
+          <StatusRow
+            icon="refresh-circle-outline"
+            title="Retrying"
+            value={`${queueStats.retrying} files`}
+          />
+          <StatusRow
+            icon="alert-circle-outline"
+            title="Failed"
+            value={`${queueStats.failed} files`}
+            danger={queueStats.failed > 0}
+          />
         </View>
+
+
 
         <SectionHeader title="Upload Queue" action={`${activeQueueItems.length} active`} />
         {activeQueueItems.length ? (
@@ -456,15 +442,45 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
 
         <Text style={[styles.sectionTitle, styles.breakdownTitle]}>Storage Breakdown</Text>
         <View style={styles.breakdownTrack}>
-          <View style={[styles.breakdownSegment, styles.photosSegment, { flex: Math.max(1, stats.photo.bytes) }]} />
-          <View style={[styles.breakdownSegment, styles.videosSegment, { flex: Math.max(1, stats.video.bytes) }]} />
-          <View style={[styles.breakdownSegment, styles.filesSegment, { flex: Math.max(1, stats.file.bytes) }]} />
+          <View
+            style={[
+              styles.breakdownSegment,
+              styles.photosSegment,
+              { flex: Math.max(1, queueStats.completedImages) },
+            ]}
+          />
+          <View
+            style={[
+              styles.breakdownSegment,
+              styles.videosSegment,
+              { flex: Math.max(1, queueStats.completedVideos) },
+            ]}
+          />
+          <View
+            style={[
+              styles.breakdownSegment,
+              styles.filesSegment,
+              {
+                flex: Math.max(
+                  1,
+                  queueStats.totalFiles - queueStats.totalImages - queueStats.totalVideos
+                ),
+              },
+            ]}
+          />
         </View>
         <View style={styles.legendRow}>
-          <LegendDot color="#5B3FFF" label="Photos" value={formatBytes(stats.photo.bytes)} />
-          <LegendDot color="#0EA5E9" label="Videos" value={formatBytes(stats.video.bytes)} />
-          <LegendDot color="#22C55E" label="Files" value={formatBytes(stats.file.bytes)} />
+          <LegendDot color="#5B3FFF" label="Photos" value={String(queueStats.completedImages)} />
+          <LegendDot color="#0EA5E9" label="Videos" value={String(queueStats.completedVideos)} />
+          <LegendDot
+            color="#22C55E"
+            label="Files"
+            value={String(
+              Math.max(0, queueStats.totalFiles - queueStats.totalImages - queueStats.totalVideos)
+            )}
+          />
         </View>
+
 
         <View style={styles.safeCard}>
           <View style={styles.safeIcon}>
@@ -473,9 +489,9 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
           <View style={styles.flex}>
             <Text style={styles.safeTitle}>Your memories are safe</Text>
             <Text style={styles.safeText} numberOfLines={1}>
-              {snapshot.meta?.last_autosync_error ||
-                (snapshot.meta?.last_autosync_at
-                  ? `Last sync: ${formatDateTime(snapshot.meta.last_autosync_at)}`
+              {meta?.last_autosync_error ||
+                (meta?.last_autosync_at
+                  ? `Last sync: ${formatDateTime(meta.last_autosync_at)}`
                   : "Auto sync starts when this phone is on the configured LAN.")}
             </Text>
           </View>
@@ -600,54 +616,13 @@ const styles = StyleSheet.create({
     backgroundColor: "#FFFFFF",
   },
   content: {
-    paddingTop: 42,
+    paddingTop: 16,
     paddingBottom: 164,
   },
   loadingContainer: {
     paddingVertical: 20,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 18,
-    marginBottom: 18,
-  },
-  headerButton: {
-    width: 28,
-    height: 28,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  brand: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  logoBox: {
-    width: 28,
-    height: 28,
-    borderRadius: 8,
-    backgroundColor: "#5B3FFF",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  headerTitle: {
-    color: "#5B3FFF",
-    fontSize: 13,
-    fontWeight: "900",
-  },
-  headerRight: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 13,
-  },
-  avatar: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
   },
   storageCard: {
     marginHorizontal: 18,

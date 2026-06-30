@@ -18,7 +18,6 @@ import {
 } from "react-native";
 
 import { FlashList } from "@shopify/flash-list";
-
 // react-native-reanimated is not installed in this project.
 // Replace reanimated usage with plain React Native components.
 const Animated = { View: View };
@@ -146,6 +145,13 @@ const formatGroupTitle = (date) => {
   return date.toLocaleDateString(undefined, {
     month: "long",
     day: "numeric",
+    year: "numeric",
+  });
+};
+
+const formatMonthGroupTitle = (date) => {
+  return date.toLocaleDateString(undefined, {
+    month: "long",
     year: "numeric",
   });
 };
@@ -350,10 +356,12 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
     filteredMediaItems.forEach((item) => {
       const itemDate = getItemDate(item);
-      const key = formatGroupTitle(itemDate);
+      const key = formatMonthGroupTitle(itemDate);
+
       if (!groups[key]) {
+        // For monthly grouping, use the first day of that month for stable sorting.
         groups[key] = {
-          date: itemDate,
+          date: new Date(itemDate.getFullYear(), itemDate.getMonth(), 1),
           items: [],
         };
       }
@@ -520,9 +528,6 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
               <View style={styles.groupTitleWrap}>
                 <Ionicons name="calendar-outline" size={13} color={theme.primary} />
                 <Text style={[styles.groupTitle, { color: theme.text }]}>{item.title}</Text>
-                <Text style={[styles.groupDate, { color: theme.subText }]}>
-                  {formatShortDate(item.date)}
-                </Text>
               </View>
               <Ionicons name="chevron-down" size={16} color={theme.primary} />
             </View>
@@ -760,12 +765,10 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       ) : (
         <AppHeader
           title="Family Media Hub"
-          onOpenMenu={onOpenMenu}
-          rightContent={
-            <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
-              <ThemedAvatar uri={viewerProfile.image} name={viewerProfile.name} style={styles.avatar} />
-            </TouchableOpacity>
-          }
+          onMenuPress={onOpenMenu}
+          onProfilePress={() => navigation.navigate("Profile")}
+          avatarUri={viewerProfile.image}
+          avatarName={viewerProfile.name}
         />
       )}
 
@@ -1015,11 +1018,6 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: 132,
-  },
-  avatar: {
-    width: moderateScale(34),
-    height: moderateScale(34),
-    borderRadius: moderateScale(17),
   },
   statsRow: {
     flexDirection: "row",

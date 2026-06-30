@@ -12,17 +12,16 @@ import { useProfile } from "../../context/ProfileContext";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
 import { useTheme } from "../../context/ThemeContext";
 
-export default function PersonalInformationScreen({ navigation }) {
-  const { profile } = useProfile();
+export default function PersonalInformationScreen({ navigation, onOpenMenu }) {
+  const { viewerProfile } = useProfile();
   const { theme } = useTheme();
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <AppHeader
         title="Personal Information"
-        showBackButton={true}
-        navigation={navigation}
-        navigateTo="Profile"
+        onMenuPress={onOpenMenu}
+        onProfilePress={() => navigation.navigate("Profile")}
       />
 
       <ScrollView showsVerticalScrollIndicator={false}>

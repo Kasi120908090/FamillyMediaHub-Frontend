@@ -8,7 +8,6 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import { useProfile } from "../../context/ProfileContext";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
@@ -134,7 +133,7 @@ const notifications = [
 ];
 
 export default function NotificationsScreen({ navigation, onOpenMenu }) {
-  const { profile } = useProfile();
+  const { viewerProfile } = useProfile();
   const [activeTab, setActiveTab] = useState("All");
 
   const listData = useMemo(() => {
@@ -168,14 +167,9 @@ export default function NotificationsScreen({ navigation, onOpenMenu }) {
       <AppHeader
         title="Notifications"
         onOpenMenu={onOpenMenu}
-        rightContent={
-          <TouchableOpacity
-            onPress={() => navigation?.navigate("Profile")}
-            activeOpacity={0.85}
-          >
-            <ThemedAvatar uri={profile.image} name={profile.name} style={styles.headerAvatar} />
-          </TouchableOpacity>
-        }
+        onProfilePress={() => navigation.navigate("Profile")}
+        avatarUri={viewerProfile.image}
+        avatarName={viewerProfile.name}
       />
 
       <View style={styles.tabs}>

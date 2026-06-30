@@ -172,8 +172,10 @@ export default function EditProfileScreen({ navigation, onOpenMenu }) {
       <ScrollView showsVerticalScrollIndicator={false}>
         <AppHeader
           title="Profile"
-          onOpenMenu={onOpenMenu}
-          rightIcon="create-outline"
+          onMenuPress={onOpenMenu}
+          onProfilePress={() => {}} // Already on profile
+          avatarUri={profile.image}
+          avatarName={profile.name}
         />
 
         <View style={styles.profileSection}>

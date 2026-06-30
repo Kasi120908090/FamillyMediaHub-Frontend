@@ -1,5 +1,6 @@
 import React, { useCallback, useMemo } from "react";
 import {
+  Alert,
   FlatList,
   StyleSheet,
   Text,
@@ -7,7 +8,6 @@ import {
   View,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import CachedImage from "../../components/media/CachedImage";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
@@ -75,6 +75,20 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
     [authToken]
   );
 
+  const confirmRestore = useCallback((item) => {
+    Alert.alert(
+      "Restore Item",
+      "Are you sure you want to restore this item from the recycle bin?",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Restore",
+          onPress: () => restoreMediaFromRecycleBin(item),
+        },
+      ]
+    );
+  }, [restoreMediaFromRecycleBin]);
+
   const renderPreview = useCallback((item) => {
     const category = getNormalizedCategory(item);
 
@@ -110,7 +124,7 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
         {canManageMedia ? (
           <TouchableOpacity
             style={[styles.restoreButton, { backgroundColor: theme.primary }]}
-            onPress={() => restoreMediaFromRecycleBin(item)}
+            onPress={() => confirmRestore(item)}
             activeOpacity={0.85}
           >
             <Ionicons name="refresh" size={17} color={theme.buttonText} />
@@ -118,18 +132,16 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
         ) : null}
       </View>
     );
-  }, [canManageMedia, renderPreview, restoreMediaFromRecycleBin, theme]);
+  }, [canManageMedia, renderPreview, confirmRestore, theme]);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <AppHeader
         title="Recycle Bin"
-        onOpenMenu={onOpenMenu}
-        rightContent={
-          <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
-            <ThemedAvatar uri={viewerProfile?.image} name={viewerProfile?.name} style={styles.avatar} />
-          </TouchableOpacity>
-        }
+        onMenuPress={onOpenMenu}
+        onProfilePress={() => navigation.navigate("Profile")}
+        avatarUri={viewerProfile?.image}
+        avatarName={viewerProfile?.name}
       />
 
       <FlatList

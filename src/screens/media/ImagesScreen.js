@@ -380,13 +380,11 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <AppHeader
-        title="Images"
-        onOpenMenu={onOpenMenu}
-        rightContent={
-          <TouchableOpacity onPress={() => navigation.navigate("Profile")} activeOpacity={0.85}>
-            <ThemedAvatar uri={viewerProfile.image} name={viewerProfile.name} style={styles.avatar} />
-          </TouchableOpacity>
-        }
+        title="All Images"
+        onMenuPress={onOpenMenu}
+        onProfilePress={() => navigation.navigate("Profile")}
+        avatarUri={viewerProfile.image}
+        avatarName={viewerProfile.name}
       />
 
       <FlashList
@@ -546,11 +544,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: ui.bg,
-  },
-  avatar: {
-    width: moderateScale(38),
-    height: moderateScale(38),
-    borderRadius: moderateScale(19),
   },
   content: {
     paddingBottom: 132,

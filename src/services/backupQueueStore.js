@@ -19,6 +19,16 @@ const now = () => new Date().toISOString();
 const createLocalId = () =>
   `backup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
+const queueListeners = new Set();
+
+const notifyQueueChanged = () => {
+  queueListeners.forEach((listener) => {
+    Promise.resolve()
+      .then(listener)
+      .catch(() => {});
+  });
+};
+
 const getNullableSize = (item) => {
   const raw = item.file_size ?? item.fileSize ?? item.size ?? item.sizeBytes ?? null;
   const numeric = raw === null || raw === undefined ? null : Number(raw);
@@ -63,6 +73,79 @@ const isInvalidZeroByteQueueItem = (item = {}) => {
   const extension = fileName.split("?")[0].split(".").pop();
   const sourceExtensions = new Set(["js", "jsx", "ts", "tsx", "map", "json", "lock", "log", "tmp", "cache"]);
   return sourceExtensions.has(extension);
+};
+
+const getQueueItemKind = (item = {}) => {
+  const kind = String(item.kind || "").toLowerCase();
+  const contentType = String(item.content_type || "").toLowerCase();
+  const fileName = String(item.file_name || item.original_file_name || item.local_uri || "").toLowerCase();
+
+  if (kind === "photo" || kind === "image" || contentType.startsWith("image/") || /\.(jpg|jpeg|png|heic|webp)$/.test(fileName)) {
+    return "photo";
+  }
+
+  if (kind === "video" || contentType.startsWith("video/") || /\.(mp4|mov|mkv|avi|webm)$/.test(fileName)) {
+    return "video";
+  }
+
+  return "file";
+};
+
+const createQueueStats = (items = []) => {
+  const stats = {
+    completedImages: 0,
+    completedVideos: 0,
+    pending: 0,
+    uploading: 0,
+    verifying: 0,
+    failed: 0,
+    retrying: 0,
+    totalImages: 0,
+    totalVideos: 0,
+    totalFiles: items.length,
+    uploadedBytes: 0,
+    totalBytes: 0,
+    totalProgressPercent: 0,
+    queueHealth: "HEALTHY",
+  };
+
+  items.forEach((item) => {
+    const kind = getQueueItemKind(item);
+    const fileSize = Number(item.file_size || 0);
+    const uploaded = item.status === BACKUP_QUEUE_STATUS.COMPLETE
+      ? fileSize
+      : Number(item.bytes_received || 0);
+
+    if (kind === "photo") {
+      stats.totalImages += 1;
+      if (item.status === BACKUP_QUEUE_STATUS.COMPLETE) stats.completedImages += 1;
+    } else if (kind === "video") {
+      stats.totalVideos += 1;
+      if (item.status === BACKUP_QUEUE_STATUS.COMPLETE) stats.completedVideos += 1;
+    }
+
+    stats.totalBytes += fileSize;
+    stats.uploadedBytes += Math.min(uploaded, fileSize || uploaded);
+
+    if (item.status === BACKUP_QUEUE_STATUS.PENDING || item.status === BACKUP_QUEUE_STATUS.PAUSED) {
+      stats.pending += 1;
+    } else if (item.status === BACKUP_QUEUE_STATUS.UPLOADING) {
+      stats.uploading += 1;
+    } else if (item.status === BACKUP_QUEUE_STATUS.FAILED) {
+      stats.failed += 1;
+    }
+
+    if (Number(item.attempts || 0) > 0 && item.status !== BACKUP_QUEUE_STATUS.COMPLETE) {
+      stats.retrying += 1;
+    }
+  });
+
+  stats.totalProgressPercent = stats.totalBytes
+    ? Math.min(100, Math.round((stats.uploadedBytes / stats.totalBytes) * 100))
+    : 0;
+  stats.queueHealth = stats.failed > 0 ? "NEEDS_ATTENTION" : "HEALTHY";
+
+  return stats;
 };
 
 
@@ -366,6 +449,14 @@ export const backupQueueStore = {
   get storageType() {
     return activeStore?.type || "pending";
   },
+  onQueueChanged: (listener) => {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+
+    queueListeners.add(listener);
+    return () => queueListeners.delete(listener);
+  },
   init: async () => getStore(),
   createItem: (asset, defaults = {}) =>
     normalizeQueueItem({
@@ -383,11 +474,42 @@ export const backupQueueStore = {
       status: defaults.status,
     }),
   getAll: async () => (await getStore()).getAll(),
-  getActive: async () => (await getStore()).getActive(),
+  getActive: async (limit) => {
+    const items = await (await getStore()).getActive();
+    return Number.isFinite(Number(limit)) ? items.slice(0, Number(limit)) : items;
+  },
   getById: async (id) => (await getStore()).getById(id),
-  upsert: async (item) => (await getStore()).upsert(item),
-  update: async (id, updates) => (await getStore()).update(id, updates),
-  remove: async (id) => (await getStore()).remove(id),
-  clearComplete: async () => (await getStore()).clearComplete(),
-  clearInvalidZeroByte: async () => (await getStore()).clearInvalidZeroByte(),
+  getRecent: async (limit = 10) => {
+    const items = await (await getStore()).getAll();
+    return items.slice(0, Math.max(0, Number(limit) || 10));
+  },
+  getMeta: async () => backupQueueMetaStore.get(),
+  getQueueStats: async () => createQueueStats(await (await getStore()).getAll()),
+  upsert: async (item) => {
+    const result = await (await getStore()).upsert(item);
+    notifyQueueChanged();
+    return result;
+  },
+  update: async (id, updates) => {
+    const result = await (await getStore()).update(id, updates);
+    if (result) {
+      notifyQueueChanged();
+    }
+    return result;
+  },
+  remove: async (id) => {
+    const result = await (await getStore()).remove(id);
+    notifyQueueChanged();
+    return result;
+  },
+  clearComplete: async () => {
+    const result = await (await getStore()).clearComplete();
+    notifyQueueChanged();
+    return result;
+  },
+  clearInvalidZeroByte: async () => {
+    const result = await (await getStore()).clearInvalidZeroByte();
+    notifyQueueChanged();
+    return result;
+  },
 };

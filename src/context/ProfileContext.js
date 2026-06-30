@@ -349,6 +349,12 @@ const markUserForFirstLoginSetup = (user) => ({
 
 export function ProfileProvider({ children }) {
   const [profile, setProfile] = useState(defaultProfile);
+  const [globalRefreshNonce, setGlobalRefreshNonce] = useState(0);
+  const globalRefreshLockRef = useRef({
+    inFlight: false,
+    lastKey: "",
+    lastAt: 0,
+  });
   const [authToken, setAuthToken] = useState("");
   const [currentUser, setCurrentUser] = useState(null);
   const [childrenList, setChildrenList] = useState([]);
@@ -485,6 +491,47 @@ export function ProfileProvider({ children }) {
       return handleProtectedError(error);
     }
   }, [applyCurrentUser, authToken, currentUser, handleProtectedError, persistSession]);
+
+  const requestGlobalRefresh = useCallback(
+    async ({ reason = "upload" } = {}) => {
+      const userIdKey = currentUser?.id ?? "unknown";
+      const childKey = childAccount ? "child" : "parent";
+      const refreshKey = `${userIdKey}:${childKey}:${reason}`;
+      const now = Date.now();
+
+      // Dedupe: ignore identical refresh requests fired repeatedly in a short window.
+      if (globalRefreshLockRef.current.lastKey === refreshKey && now - globalRefreshLockRef.current.lastAt < 1500) {
+        return false;
+      }
+
+      if (globalRefreshLockRef.current.inFlight) {
+        // A refresh is already running; let the latest request be represented by the nonce update below.
+        return false;
+      }
+
+      globalRefreshLockRef.current.inFlight = true;
+      globalRefreshLockRef.current.lastKey = refreshKey;
+      globalRefreshLockRef.current.lastAt = now;
+
+      try {
+        // Trigger media reloads from the central source of truth.
+        await Promise.resolve().then(() => {
+          setGlobalRefreshNonce((n) => n + 1);
+        });
+
+        // Refresh media for the active scope.
+        if (authToken) {
+          const activeChildIdForScope = childAccount ? loggedInChildId : null;
+          await loadChildMedia(activeChildIdForScope).catch(() => {});
+        }
+
+        return true;
+      } finally {
+        globalRefreshLockRef.current.inFlight = false;
+      }
+    },
+    [authToken, childAccount, currentUser?.id, loggedInChildId, loadChildMedia]
+  );
 
   const refreshDevices = useCallback(async () => {
     if (!authToken || !parentAdminReady) {
