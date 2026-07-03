@@ -74,6 +74,11 @@ const getPrefetchRange = (items, currentIndex) => {
   }));
 };
 
+const isTransientPlaybackStop = (error) => {
+  const message = String(error?.message || error || "").toLowerCase();
+  return message.includes("operation stopped") || message.includes("operation was stopped");
+};
+
 export const getMediaViewerItemId = (item, index = 0) =>
   String(
     item?.id ??
@@ -266,6 +271,8 @@ const MediaViewerPage = memo(function MediaViewerPage({
   const [savedProgress, setSavedProgress] = useState(null);
   const [resumeChoice, setResumeChoice] = useState(null);
   const [progressLoading, setProgressLoading] = useState(false);
+  const [playerRecoveryNonce, setPlayerRecoveryNonce] = useState(0);
+  const recoveryCountRef = useRef(0);
 
   const handleZoomChange = useCallback(
     (scale) => {
@@ -294,7 +301,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
   );
 
   useEffect(() => {
-    if (type !== "video" || !item) {
+    if (type !== "video" || !item || !isActiveVideo) {
       setSavedProgress(null);
       setResumeChoice(null);
       setProgressLoading(false);
@@ -325,7 +332,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
       cancelled = true;
       persistProgress();
     };
-  }, [authToken, item, itemId, persistProgress, progressOwner, type]);
+  }, [authToken, isActiveVideo, item, itemId, persistProgress, progressOwner, type]);
 
   useEffect(() => {
     if (type !== "video") return undefined;
@@ -363,6 +370,22 @@ const MediaViewerPage = memo(function MediaViewerPage({
     }
   }, [authToken, item, progressOwner, type]);
 
+  const handleFatalPlaybackError = useCallback((error) => {
+    if (!isActiveVideo) return;
+    const transientStop = isTransientPlaybackStop(error);
+    console.log("[MediaViewer] Recovering video player after fatal load error", {
+      itemId,
+      error: error?.message || String(error),
+      transientStop,
+    });
+    const maxRecoveries = transientStop ? 3 : 1;
+    if (recoveryCountRef.current >= maxRecoveries) {
+      return;
+    }
+    recoveryCountRef.current += 1;
+    setPlayerRecoveryNonce((current) => current + 1);
+  }, [isActiveVideo, itemId]);
+
   const handleContinueWatching = useCallback(() => {
     setResumeChoice("continue");
   }, []);
@@ -381,6 +404,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
     Boolean(savedProgress && !resumeChoice && !progressLoading) &&
     shouldOfferResume(savedProgress, currentMediaId);
   const shouldPlayVideo = isActiveVideo && Boolean(resumeChoice) && !progressLoading;
+  const shouldMountVideoPlayer = isActiveVideo && !progressLoading && Boolean(resumeChoice);
   const initialPositionSeconds =
     resumeChoice === "continue" && shouldOfferResume(savedProgress, currentMediaId)
       ? savedProgress?.lastPosition ?? savedProgress?.positionSeconds ?? 0
@@ -402,9 +426,14 @@ const MediaViewerPage = memo(function MediaViewerPage({
   );
   const imageStyle = useMemo(() => [styles.image, { width, height }], [height, width]);
   const videoKey = useMemo(
-    () => `${itemId}-${videoSource?.uri || "video"}-${initialPositionSeconds}-${String(shouldPlayVideo)}`,
-    [initialPositionSeconds, itemId, shouldPlayVideo, videoSource?.uri]
+    () => `${itemId}-${videoSource?.uri || "video"}-${initialPositionSeconds}-${playerRecoveryNonce}`,
+    [initialPositionSeconds, itemId, playerRecoveryNonce, videoSource?.uri]
   );
+
+  useEffect(() => {
+    recoveryCountRef.current = 0;
+    setPlayerRecoveryNonce(0);
+  }, [itemId, videoSource?.uri]);
 
   if (type === "video" && isActiveVideo) {
     return (
@@ -414,8 +443,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
           activeOpacity={1}
           onPress={showResumePrompt ? undefined : onSingleTap}
         >
-          {/* Only render the VideoPlayer if it's the active video to prevent lingering surfaces */}
-          {isActiveVideo ? (
+          {shouldMountVideoPlayer ? (
             <VideoPlayer
               key={videoKey}
               source={videoSource}
@@ -428,10 +456,16 @@ const MediaViewerPage = memo(function MediaViewerPage({
               posterSource={posterSource}
               onPlaybackProgress={handlePlaybackProgress}
               onPlaybackEnd={handlePlaybackEnd}
+              onFatalPlaybackError={handleFatalPlaybackError}
               onControlsInteraction={onVideoInteraction}
             />
           ) : (
-            <CachedImage source={posterSource} style={styles.image} contentFit="contain" />
+            <View style={styles.videoLoadingWrap}>
+              <CachedImage source={posterSource} style={styles.image} contentFit="contain" />
+              <View style={styles.videoLoadingScrim}>
+                <Ionicons name="play-circle" size={54} color="rgba(255,255,255,0.72)" />
+              </View>
+            </View>
           )}
         </TouchableOpacity>
         <ContinueWatchingModal
@@ -852,9 +886,9 @@ export default function MediaViewer({
           onMomentumScrollEnd={handleMomentumScrollEnd}
           onScrollToIndexFailed={handleScrollToIndexFailed}
           showsHorizontalScrollIndicator={false}
-          windowSize={5}
+          windowSize={Platform.OS === "ios" ? 3 : 5}
           initialNumToRender={1}
-          maxToRenderPerBatch={2}
+          maxToRenderPerBatch={1}
           removeClippedSubviews={Platform.OS !== "ios"}
           extraData={flatListExtraData}
         />
@@ -984,6 +1018,18 @@ const styles = StyleSheet.create({
     width: "100%",
     height: "100%",
     backgroundColor: "#000",
+  },
+  videoLoadingWrap: {
+    flex: 1,
+    width: "100%",
+    height: "100%",
+    backgroundColor: "#000",
+  },
+  videoLoadingScrim: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.18)",
   },
   topOverlay: {
     position: "absolute",

@@ -15,12 +15,11 @@ export class BackupQueueManager {
 
   async enqueue(assets, defaults = {}) {
     await this.init();
-    const queued = [];
-
-    for (const asset of mediaFilterService.filterSupported(assets)) {
-      const item = this.store.createItem(asset, defaults);
-      queued.push(await this.store.upsert(item));
-    }
+    const queued = await this.store.upsertMany(
+      mediaFilterService.filterSupported(assets).map((asset) =>
+        this.store.createItem(asset, defaults)
+      )
+    );
 
     logger.info("Assets queued", { count: queued.length });
     return queued;

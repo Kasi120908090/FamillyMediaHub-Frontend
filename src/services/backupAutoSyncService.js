@@ -7,16 +7,13 @@ import {
   ensureMediaLibraryPermissions,
   requestMediaLibraryPermissions,
 } from "../utils/permissionHelper";
-import { resolveNullableFileSize } from "../utils/backupFileInfo";
-import { mediaTypeResolver } from "./media/MediaTypeResolver";
-import { prepareMediaForUpload } from "../utils/mediaPreparation";
 import { createBackupLogger } from "../utils/backupLogger";
 import { createAssetDedupKey } from "../utils/mediaConstants";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
 const LAST_PERMISSION_TYPE_KEY = "@family-media-hub/backup-autosync-last-limited-type";
 const DEFAULT_SCAN_LIMIT = 10000;
-const SCAN_PAGE_SIZE = 50;
+const SCAN_PAGE_SIZE = 250;
 const HEALTH_TIMEOUT_MS = 3000;
 const STOPPED_REASON = "auto sync is disabled";
 const logger = createBackupLogger("BackupScan");
@@ -101,10 +98,6 @@ const getMimeType = (asset) => {
   return "image/jpeg";
 };
 
-const getFileSize = async (uri, fallbackSize = 0) => {
-  return resolveNullableFileSize({ uri, size: fallbackSize }, { uri });
-};
-
 const getFileExtension = (value) => {
   const fileName = String(value || "").split("?")[0].toLowerCase();
   const match = fileName.match(/\.([^.\/]+)$/);
@@ -130,10 +123,10 @@ const MIME_BY_EXTENSION = {
   pdf: "application/pdf",
 };
 
-const getAssetFileName = (asset, info) =>
+const getAssetFileName = (asset, info = asset) =>
   String(info?.filename || asset?.filename || info?.uri || asset?.uri || "");
 
-const getAssetMimeType = (asset, info) => {
+const getAssetMimeType = (asset, info = asset) => {
   const explicitMime = String(info?.mimeType || asset?.mimeType || "").toLowerCase();
   if (explicitMime.includes("/")) {
     return explicitMime;
@@ -147,16 +140,15 @@ const getAssetMimeType = (asset, info) => {
   return getMimeType(asset);
 };
 
-const getExpectedAssetKind = (asset, info) => {
-  const resolved = mediaTypeResolver.resolve({
-    ...asset,
-    ...info,
-    name: getAssetFileName(asset, info),
-    mimeType: getAssetMimeType(asset, info),
-  });
+const getExpectedAssetKind = (asset, info = asset) => {
+  const mediaType = String(asset?.expectedBackupType || info?.mediaType || asset?.mediaType || "").toLowerCase();
+  const mimeType = getAssetMimeType(asset, info);
+  const fileName = getAssetFileName(asset, info).toLowerCase();
 
-  if (resolved === "image") return "photo";
-  if (resolved === "video") return "video";
+  if (mediaType === "photo" || mediaType === "image" || mimeType.startsWith("image/")) return "photo";
+  if (mediaType === "video" || mimeType.startsWith("video/")) return "video";
+  if (/\.(jpg|jpeg|png|gif|webp|heic|heif)$/i.test(fileName)) return "photo";
+  if (/\.(mp4|mov|m4v|webm|mkv|avi|3gp)$/i.test(fileName)) return "video";
   return null;
 };
 
@@ -324,6 +316,7 @@ const scanMediaAssets = async (settings, options = {}) => {
 
   const limit = Math.max(1, Number(settings.scanLimit || DEFAULT_SCAN_LIMIT));
   const discovered = [];
+  const discoveredAt = Date.now();
 
   for (const scanType of scanTypes) {
     let after = null;
@@ -381,7 +374,6 @@ const scanMediaAssets = async (settings, options = {}) => {
   const assets = [];
   const skipped = [];
   const seenAssetKeys = new Set();
-  let missingSizeWarningIssued = false;
   let processingFailureCount = 0;
 
   for (const asset of discovered) {
@@ -393,64 +385,50 @@ const scanMediaAssets = async (settings, options = {}) => {
     }
 
     try {
-      let info = asset;
-      try {
-        if (MediaLibrary.getAssetInfoAsync) {
-          info = await MediaLibrary.getAssetInfoAsync(asset);
-        }
-      } catch (infoError) {
-        logger.warn("Detailed asset info unavailable", { reason: infoError?.message || String(infoError) });
-      }
-
-      const uri = info?.localUri || info?.uri || asset.uri;
-      const fileName = getAssetFileName(asset, info);
+      const uri = asset.uri;
+      const fileName = getAssetFileName(asset);
 
       if (!uri) {
         skipped.push(fileName || asset.id);
         continue;
       }
 
-      if (!isSupportedBackupAsset({ asset, info, expectedType: asset.expectedBackupType })) {
+      if (!isSupportedBackupAsset({ asset, info: asset, expectedType: asset.expectedBackupType })) {
         continue;
       }
 
-      const fileSize = await getFileSize(uri, info?.fileSize ?? asset.fileSize ?? info?.size ?? null);
-
-      if (fileSize === null && !missingSizeWarningIssued) {
-        logger.warn("Asset size unavailable; queueing with unknown size", { type: asset.expectedBackupType });
-        missingSizeWarningIssued = true;
-      }
-
-      const dedupKey = createAssetDedupKey(asset, info, fileSize);
+      const fallbackSize = asset.fileSize ?? asset.size ?? null;
+      const dedupKey = createAssetDedupKey(asset, asset, fallbackSize);
       if (seenAssetKeys.has(dedupKey)) {
         continue;
       }
       seenAssetKeys.add(dedupKey);
 
-      const preparedAsset = await prepareMediaForUpload(
-        {
-          ...asset,
-          ...info,
-          uri,
-          name: fileName || `media-${asset.id}`,
-          fileName: fileName || `media-${asset.id}`,
-          mimeType: getAssetMimeType(asset, info) || getMimeType(asset),
-          size: fileSize || undefined,
-          fileSize: fileSize || undefined,
-          duration: asset.duration,
-          mediaType: asset.expectedBackupType || asset.mediaType,
-          kind: asset.expectedBackupType,
-        },
-        {
-          category: asset.expectedBackupType,
-          maxHashBytes: 64 * 1024 * 1024,
-        }
-      );
-
       assets.push({
-        ...preparedAsset,
-        id: asset.id || info?.id || asset.localIdentifier || info?.localIdentifier || createAutoBackupId(asset, fileSize),
-        mediaType: asset.expectedBackupType || preparedAsset.kind || asset.mediaType,
+        id: asset.id || asset.localIdentifier || createAutoBackupId(asset, fallbackSize),
+        uri,
+        localUri: uri,
+        local_uri: uri,
+        name: fileName || `media-${asset.id}`,
+        fileName: fileName || `media-${asset.id}`,
+        originalFileName: fileName || `media-${asset.id}`,
+        original_file_name: fileName || `media-${asset.id}`,
+        mimeType: getAssetMimeType(asset) || getMimeType(asset),
+        content_type: getAssetMimeType(asset) || getMimeType(asset),
+        type: getAssetMimeType(asset) || getMimeType(asset),
+        size: fallbackSize || undefined,
+        fileSize: fallbackSize || undefined,
+        file_size: fallbackSize || null,
+        duration: Number(asset.duration || 0),
+        mediaType: asset.expectedBackupType || asset.mediaType,
+        kind: asset.expectedBackupType,
+        dedup_key: dedupKey,
+        dedupKey,
+        creationTime: asset.creationTime,
+        modificationTime: asset.modificationTime,
+        width: asset.width,
+        height: asset.height,
+        scan_discovered_at: discoveredAt,
       });
     } catch (error) {
       processingFailureCount += 1;

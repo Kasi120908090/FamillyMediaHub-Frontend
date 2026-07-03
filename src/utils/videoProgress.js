@@ -210,6 +210,15 @@ const getUpdatedAtMs = (progress) => {
   return Number.isNaN(time) ? 0 : time;
 };
 
+const toUnixSeconds = (value) => {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.max(0, Math.floor(value));
+  }
+
+  const parsed = new Date(value || Date.now()).getTime();
+  return Number.isNaN(parsed) ? Math.floor(Date.now() / 1000) : Math.floor(parsed / 1000);
+};
+
 export const shouldOfferResume = (progress, expectedMediaId = null) => {
   const currentMediaId = expectedMediaId ? String(expectedMediaId) : null;
   const savedMediaId = progress?.mediaId ? String(progress.mediaId) : null;
@@ -383,7 +392,7 @@ const saveVideoProgressRemote = async (owner, itemOrKey, progress, options = {})
         duration: normalized.durationSeconds,
         duration_seconds: normalized.durationSeconds,
         completed: normalized.completed,
-        last_watched_at: normalized.lastWatchedAt,
+        last_watched_at: toUnixSeconds(normalized.lastWatchedAt),
         updated_at: normalized.updatedAt,
       },
     });

@@ -51,6 +51,7 @@ export default function VideoThumbnail({
       : !remoteThumbLoadFailed
       ? remoteThumbSource
       : null;
+  const durationSeconds = Number(item?.duration ?? item?.duration_seconds ?? item?.durationSeconds ?? 0);
 
   return (
     <View style={[styles.container, style]}>
@@ -72,9 +73,9 @@ export default function VideoThumbnail({
         </View>
       </View>
 
-      {showDuration && item?.duration > 0 && (
+      {showDuration && durationSeconds > 0 && (
         <MediaBadge icon="time-outline">
-          {formatDuration(item.duration)}
+          {formatDuration(durationSeconds)}
         </MediaBadge>
       )}
     </View>

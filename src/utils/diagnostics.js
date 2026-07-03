@@ -7,6 +7,20 @@ const sanitizeHeaders = (headers = {}) => ({
   Authorization: headers.Authorization ? "[present]" : undefined,
 });
 
+const sanitizeUri = (uri) => {
+  if (!uri) {
+    return uri;
+  }
+
+  return String(uri).replace(/([?&]access_token=)[^&]+/i, "$1[present]");
+};
+
+const sanitizePayload = (payload = {}) => ({
+  ...payload,
+  uri: payload.uri ? sanitizeUri(payload.uri) : payload.uri,
+  headers: payload.headers ? sanitizeHeaders(payload.headers) : undefined,
+});
+
 export const diagnosticsEnabled = () => ENABLED;
 
 export const logDiagnostics = (event, payload = {}) => {
@@ -15,8 +29,7 @@ export const logDiagnostics = (event, payload = {}) => {
   console.log("[DIAGNOSTICS]", event, {
     platform: Platform.OS,
     osVersion: Platform.Version,
-    ...payload,
-    headers: payload.headers ? sanitizeHeaders(payload.headers) : undefined,
+    ...sanitizePayload(payload),
   });
 };
 
@@ -33,7 +46,7 @@ export const probeVideoStream = async (source) => {
     });
 
     const result = {
-      uri: source.uri,
+      uri: sanitizeUri(source.uri),
       status: response.status,
       acceptRanges: response.headers?.get?.("accept-ranges") || null,
       contentRange: response.headers?.get?.("content-range") || null,
@@ -46,7 +59,7 @@ export const probeVideoStream = async (source) => {
     return result;
   } catch (error) {
     logDiagnostics("video_stream_probe_error", {
-      uri: source.uri,
+      uri: sanitizeUri(source.uri),
       hasAuthorization: Boolean(source.headers?.Authorization),
       error: error?.message || String(error),
     });

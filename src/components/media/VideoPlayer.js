@@ -18,6 +18,11 @@ const formatPlaybackTime = (seconds) => {
   return `${minutes}:${String(remainingSeconds).padStart(2, "0")}`;
 };
 
+const isTransientPlaybackStop = (error) => {
+  const message = String(error?.message || error || "").toLowerCase();
+  return message.includes("operation stopped") || message.includes("operation was stopped");
+};
+
 export default function VideoPlayer({
   source,
   style,
@@ -36,6 +41,7 @@ export default function VideoPlayer({
   onPlaybackMetric,
   onPlaybackProgress,
   onPlaybackEnd,
+  onFatalPlaybackError,
   onControlsInteraction,
   showCustomControls = true,
 }) {
@@ -113,15 +119,6 @@ export default function VideoPlayer({
           player.dispose();
         }
 
-        // Always attempt to break the pipeline.
-        // Some expo-video versions don't fully release decoder resources on pause/unmount.
-        if (typeof player.replaceAsync === "function") {
-          player
-            .replaceAsync(null)
-            .catch(() => {})
-            .finally(() => {});
-        }
-
         // Break refs to allow GC.
         lastProgressRef.current = { currentTime: 0, duration: 0 };
         playbackRequestedRef.current = false;
@@ -179,7 +176,7 @@ export default function VideoPlayer({
 
       try {
         applyInitialSeek();
-        if (!playbackRequestedRef.current && !player.playing) {
+        if (player.status === "readyToPlay" && !playbackRequestedRef.current && !player.playing) {
           playbackRequestedRef.current = true;
           player.play();
         }
@@ -277,12 +274,18 @@ export default function VideoPlayer({
       }
 
       if (status === "error") {
+        const transientStop = isTransientPlaybackStop(error);
         logDiagnostics("player_error", {
           error: error?.message || String(error),
           uri: videoSource?.uri,
           hasAuthorization: Boolean(videoSource?.headers?.Authorization),
           retryAttempts: retryAttemptsRef.current,
+          transientStop,
         });
+        if (transientStop) {
+          onFatalPlaybackError?.(error);
+          return;
+        }
         const canRetry =
           retryAttemptsRef.current < 2 &&
           Boolean(videoSource?.uri) &&
@@ -313,6 +316,7 @@ export default function VideoPlayer({
         }
 
         setErrorMessage(error?.message || "Unable to play this video.");
+        onFatalPlaybackError?.(error);
       }
     });
 
@@ -326,11 +330,11 @@ export default function VideoPlayer({
   }, [
     applyInitialSeek,
     onPlaybackEnd,
+    onFatalPlaybackError,
     onPlaybackMetric,
     onPlaybackProgress,
     player,
-    videoSource?.headers?.Authorization,
-    videoSource?.uri,
+    videoSource,
   ]);
 
   useEffect(() => {

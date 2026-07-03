@@ -4,6 +4,15 @@ import { Image } from "expo-image";
 
 const firstValue = (...values) => values.find((value) => Boolean(value));
 
+const appendAccessToken = (uri, token) => {
+  if (!uri || !token || !/^https?:\/\//i.test(String(uri))) {
+    return uri;
+  }
+
+  const separator = uri.includes("?") ? "&" : "?";
+  return `${uri}${separator}access_token=${encodeURIComponent(token)}`;
+};
+
 export const getMediaUri = (item) =>
   resolveMediaUri(
     item?.local_uri ||
@@ -42,8 +51,16 @@ export const isVideoMedia = (item) => {
 export const getVideoStreamUri = (item) => {
   const explicitMediaId = getExplicitMediaId(item);
   const mediaId = explicitMediaId ?? getMediaItemId(item);
+  const hasDigitalFileIdentity = Boolean(
+    explicitMediaId ||
+      item?.source_table === "backup" ||
+      item?.source_table === "backup_files" ||
+      item?.source_table === "digital_files" ||
+      item?.source_id !== undefined ||
+      item?.storage_path
+  );
 
-  if (mediaId && isVideoMedia(item) && (explicitMediaId || !isBackupMedia(item))) {
+  if (mediaId && isVideoMedia(item) && (hasDigitalFileIdentity || !isBackupMedia(item))) {
     return resolveMediaUri(ENDPOINTS.media.videoStream(mediaId));
   }
 
@@ -51,7 +68,7 @@ export const getVideoStreamUri = (item) => {
 };
 
 export const getVideoStreamSource = (item, token) => {
-  const uri = getVideoStreamUri(item);
+  const uri = appendAccessToken(getVideoStreamUri(item), token);
 
   if (!uri) {
     return null;
@@ -60,6 +77,7 @@ export const getVideoStreamSource = (item, token) => {
   const source = {
     uri,
     contentType: "progressive",
+    useCaching: false,
   };
 
   if (token) {
@@ -209,9 +227,11 @@ export const getVideoThumbnailUri = (item) => {
   const explicitMediaId = getExplicitMediaId(item);
   const mediaId = explicitMediaId ?? getMediaItemId(item);
 
-  // Backup items may not have an existing media thumbnail endpoint.
-  // Prefer local thumbnail generation for backup videos unless we have an explicit media identifier.
-  if (mediaId && isVideoMedia(item) && explicitMediaId) {
+  if (
+    mediaId &&
+    isVideoMedia(item) &&
+    (explicitMediaId || item?.source_table === "backup" || item?.source_table === "backup_files" || item?.storage_path)
+  ) {
     return resolveMediaUri(ENDPOINTS.media.videoThumbnail(mediaId));
   }
 

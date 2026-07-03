@@ -219,6 +219,24 @@ const createAsyncStorageStore = () => {
       await writeQueue(queue);
       return index >= 0 ? queue[index] : nextItem;
     },
+    upsertMany: async (items = []) => {
+      const nextItems = items.map(normalizeQueueItem);
+      const queue = await readQueue();
+      const byId = new Map(queue.map((queued, index) => [queued.id, index]));
+
+      nextItems.forEach((nextItem) => {
+        const index = byId.get(nextItem.id);
+        if (index >= 0) {
+          queue[index] = { ...queue[index], ...nextItem, updated_at: now() };
+        } else {
+          queue.unshift(nextItem);
+          byId.set(nextItem.id, 0);
+        }
+      });
+
+      await writeQueue(queue);
+      return nextItems;
+    },
     update: async (id, updates) => {
       const queue = await readQueue();
       const index = queue.findIndex((item) => item.id === id);
@@ -259,6 +277,16 @@ const createSQLiteStore = () => {
 
   const run = async (sql, params = []) => (await getDb()).runAsync(sql, params);
   const getAll = async (sql, params = []) => (await getDb()).getAllAsync(sql, params);
+  const upsertSql = () => {
+    const placeholders = queueItemColumns.map(() => "?").join(", ");
+    const assignments = queueItemColumns
+      .filter((column) => column !== "id")
+      .map((column) => `${column} = excluded.${column}`)
+      .join(", ");
+    return `INSERT INTO ${TABLE_NAME} (${queueItemColumns.join(", ")})
+         VALUES (${placeholders})
+         ON CONFLICT(id) DO UPDATE SET ${assignments}`;
+  };
 
   return {
     type: "sqlite",
@@ -306,6 +334,10 @@ const createSQLiteStore = () => {
         )`
       );
 
+      await run(`CREATE INDEX IF NOT EXISTS idx_backup_queue_status_updated ON ${TABLE_NAME} (status, updated_at DESC)`);
+      await run(`CREATE INDEX IF NOT EXISTS idx_backup_queue_dedup_key ON ${TABLE_NAME} (dedup_key)`);
+      await run(`CREATE INDEX IF NOT EXISTS idx_backup_queue_upload_id ON ${TABLE_NAME} (upload_id)`);
+
       // Schema Migration: Add duration column if it's missing in existing installations
       try {
         const tableInfo = await getAll(`PRAGMA table_info(${TABLE_NAME})`);
@@ -351,19 +383,27 @@ const createSQLiteStore = () => {
     },
     upsert: async (item) => {
       const nextItem = normalizeQueueItem(item);
-      const placeholders = queueItemColumns.map(() => "?").join(", ");
-      const assignments = queueItemColumns
-        .filter((column) => column !== "id")
-        .map((column) => `${column} = excluded.${column}`)
-        .join(", ");
 
-      await run(
-        `INSERT INTO ${TABLE_NAME} (${queueItemColumns.join(", ")})
-         VALUES (${placeholders})
-         ON CONFLICT(id) DO UPDATE SET ${assignments}`,
-        toSqlValues(nextItem)
-      );
+      await run(upsertSql(), toSqlValues(nextItem));
       return nextItem;
+    },
+    upsertMany: async (items = []) => {
+      const nextItems = items.map(normalizeQueueItem);
+      const db = await getDb();
+      const sql = upsertSql();
+      const writeItems = async () => {
+        for (const nextItem of nextItems) {
+          await db.runAsync(sql, toSqlValues(nextItem));
+        }
+      };
+
+      if (typeof db.withTransactionAsync === "function") {
+        await db.withTransactionAsync(writeItems);
+      } else {
+        await writeItems();
+      }
+
+      return nextItems;
     },
     update: async (id, updates) => {
       const row = (await getAll(`SELECT * FROM ${TABLE_NAME} WHERE id = ? LIMIT 1`, [id]))[0];
@@ -488,6 +528,13 @@ export const backupQueueStore = {
   upsert: async (item) => {
     const result = await (await getStore()).upsert(item);
     notifyQueueChanged();
+    return result;
+  },
+  upsertMany: async (items = []) => {
+    const result = await (await getStore()).upsertMany(items);
+    if (result.length) {
+      notifyQueueChanged();
+    }
     return result;
   },
   update: async (id, updates) => {

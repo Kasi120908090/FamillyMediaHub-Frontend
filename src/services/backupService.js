@@ -57,7 +57,8 @@ const normalizeBackupItem = (item = {}) => {
     id,
     file_name: fileName,
     file_size: Number(item.file_size || item.size || item.bytes || item.fileSize || 0),
-    duration: Number(item.duration || 0),
+    duration: Number(item.duration_seconds ?? item.durationSeconds ?? item.duration ?? 0),
+    duration_seconds: Number(item.duration_seconds ?? item.durationSeconds ?? item.duration ?? 0),
     content_type: contentType,
     status,
     completed_at:
@@ -391,12 +392,11 @@ export const backupService = {
   enqueueAssets: async (assets, defaults = {}) => {
     await backupQueueStore.init();
     await backupQueueStore.clearInvalidZeroByte();
-    const queuedItems = [];
-
-    for (const asset of mediaFilterService.filterSupported(assets)) {
-      const item = backupQueueStore.createItem(asset, defaults);
-      queuedItems.push(await backupQueueStore.upsert(item));
-    }
+    const queuedItems = await backupQueueStore.upsertMany(
+      mediaFilterService.filterSupported(assets).map((asset) =>
+        backupQueueStore.createItem(asset, defaults)
+      )
+    );
 
     await backupQueueMetaStore.merge({
       last_enqueue_at: new Date().toISOString(),

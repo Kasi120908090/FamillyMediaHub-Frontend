@@ -1,14 +1,29 @@
 import * as MediaLibrary from "expo-media-library";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { ensureMediaLibraryPermissions } from "../../utils/permissionHelper";
-import { resolveNullableFileSize } from "../../utils/backupFileInfo";
 import { mediaFilterService } from "../media/MediaFilterService";
-import { mediaTypeResolver } from "../media/MediaTypeResolver";
 import { createBackupLogger } from "../../utils/backupLogger";
 
 const SCANNER_CURSOR_KEY = "@family-media-hub/backup-scanner-cursors";
-const DEFAULT_PAGE_SIZE = 50;
+const DEFAULT_PAGE_SIZE = 250;
 const logger = createBackupLogger("BackupScan");
+const MIME_BY_EXTENSION = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  gif: "image/gif",
+  webp: "image/webp",
+  heic: "image/heic",
+  heif: "image/heif",
+  mp4: "video/mp4",
+  m4v: "video/x-m4v",
+  mov: "video/quicktime",
+  qt: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  "3gp": "video/3gpp",
+};
 
 const mediaLibraryType = (type) => {
   if (type === "photo") return MediaLibrary.MediaType?.photo;
@@ -17,16 +32,18 @@ const mediaLibraryType = (type) => {
 };
 
 const normalizeKind = (type) => (type === "photo" || type === "image" ? "photo" : type);
+const inferMimeType = (name = "", type) => {
+  const extension = String(name).split("?")[0].split(".").pop()?.toLowerCase();
+  return MIME_BY_EXTENSION[extension] || (type === "video" ? "video/mp4" : "image/jpeg");
+};
 
 export class BackupScanner {
   constructor({
     pageSize = DEFAULT_PAGE_SIZE,
     filter = mediaFilterService,
-    resolver = mediaTypeResolver,
   } = {}) {
-    this.pageSize = Math.max(20, Math.min(50, Number(pageSize || DEFAULT_PAGE_SIZE)));
+    this.pageSize = Math.max(50, Math.min(500, Number(pageSize || DEFAULT_PAGE_SIZE)));
     this.filter = filter;
-    this.resolver = resolver;
     this.cancelled = false;
   }
 
@@ -79,13 +96,12 @@ export class BackupScanner {
           }
 
           discoveredCount += 1;
-          const info = await MediaLibrary.getAssetInfoAsync?.(asset).catch(() => asset);
-          const uri = info?.localUri || info?.uri || asset.uri;
+          const uri = asset.uri;
+          const name = asset.filename || `media-${asset.id}`;
           const candidate = {
             ...asset,
-            ...info,
             uri,
-            name: info?.filename || asset.filename || `media-${asset.id}`,
+            name,
             mediaType: type,
             kind: type,
           };
@@ -94,14 +110,13 @@ export class BackupScanner {
             continue;
           }
 
-          const size = await resolveNullableFileSize(candidate, info);
           batch.push({
             id: asset.id,
             uri,
-            name: candidate.name,
-            size,
-            fileSize: size,
-            mimeType: candidate.mimeType || (type === "video" ? "video/mp4" : "image/jpeg"),
+            name,
+            size: null,
+            fileSize: null,
+            mimeType: asset.mimeType || inferMimeType(name, type),
             duration: asset.duration || 0,
             mediaType: type,
             kind: type,
