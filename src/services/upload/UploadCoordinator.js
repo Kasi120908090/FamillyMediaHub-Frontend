@@ -252,7 +252,6 @@ export default class UploadCoordinator {
         upload_id: item.uploadId || null,
         child_id: item.childId,
         device_id: item.deviceId,
-        media_type: uploadCategory,
         category: uploadCategory,
         file: item.file,
       };

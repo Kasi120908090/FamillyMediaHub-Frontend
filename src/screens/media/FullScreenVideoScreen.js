@@ -13,6 +13,7 @@ import {
   StatusBar,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useIsFocused } from '@react-navigation/native';
 import VideoPlayer from '../../components/media/VideoPlayer';
 import { Ionicons } from '@expo/vector-icons';
 import ZoomableMedia from '../../components/media/ZoomableMedia';
@@ -47,6 +48,7 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
   const lastSavedAtRef = useRef(0);
   const lastProgressRef = useRef({ currentTime: 0, duration: 0 });
   const isActive = index === currentIndex;
+  const isScreenFocused = useIsFocused();
   const videoSource = React.useMemo(
     () => (item ? getVideoStreamSource(item, authToken) : null),
     [authToken, item]
@@ -176,7 +178,7 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
     Boolean(currentMediaId) &&
     Boolean(isActive && savedProgress && !resumeChoice && !progressLoading) &&
     shouldOfferResume(savedProgress, currentMediaId);
-  const shouldPlay = Boolean(isActive && videoSource && resumeChoice && !progressLoading);
+  const shouldPlay = Boolean(isActive && videoSource && resumeChoice && !progressLoading && isScreenFocused);
   const initialPositionSeconds =
     resumeChoice === 'continue' && shouldOfferResume(savedProgress, currentMediaId)
       ? savedProgress?.lastPosition ?? savedProgress?.positionSeconds ?? 0
@@ -240,13 +242,13 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
 
 export default function FullScreenVideoScreen({ route, navigation }) {
   const { mediaItems = [], initialIndex = 0 } = route.params || {};
-  const { canManageMedia, moveMediaToRecycleBin, authToken, currentUser } = useProfile();
+  const { canManageMedia, moveMediaToRecycleBin, authToken, currentUser, syncState } = useProfile();
   const viewabilityConfig = useRef({ itemVisiblePercentThreshold: 80 }).current;
   const safeInitialIndex = Math.min(Math.max(initialIndex, 0), Math.max(mediaItems.length - 1, 0));
   const [currentIndex, setCurrentIndex] = useState(safeInitialIndex);
   const [isZoomed, setIsZoomed] = useState(false);
 
-  const currentItem = mediaItems[currentIndex] || null;
+  const currentItem = (Array.isArray(syncState?.media?.items) && syncState.media.items[currentIndex]) || mediaItems[currentIndex] || null;
   const currentVideoSource = currentItem ? getVideoStreamSource(currentItem, authToken) : null;
 
   useEffect(() => {

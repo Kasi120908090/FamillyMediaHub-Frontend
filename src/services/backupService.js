@@ -5,6 +5,7 @@ import { ChunkUploader, DEFAULT_CHUNK_SIZE } from "./backup/ChunkUploader";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import { mediaFilterService } from "./media/MediaFilterService";
 import { createBackupLogger } from "../utils/backupLogger";
+import { mediaService } from "./mediaService";
 import { getFileExtensionFromUri, normalizeUploadUri } from "../utils/fileUtils";
 
 const STOPPED_REASON = "auto sync is disabled";
@@ -106,6 +107,34 @@ const createBackupInitBody = (item, sha256Hash) => ({
   original_path: item.local_uri || item.file_name,
   child_id: item.child_id || undefined,
 });
+
+const isStaleUploadSessionError = (error) => {
+  if (!error) return false;
+  const message = String(error?.message || error?.data?.detail || error?.data?.message || "").toLowerCase();
+  return error?.status === 404 && message.includes("backup upload session not found");
+};
+
+const resetStaleUploadSession = async (current) => {
+  if (!current?.upload_id) {
+    return current;
+  }
+
+  const resetItem = await backupQueueStore.update(current.id, {
+    upload_id: null,
+    bytes_received: 0,
+    error: "",
+    last_error_code: "STALE_UPLOAD_SESSION",
+  });
+
+  logger.backup("BACKUP_UPLOAD_SESSION_RESET", getBackupLogContext(resetItem, {
+    uploadId: current.upload_id,
+    responseBody: {
+      reason: "stale upload session detected",
+    },
+  }));
+
+  return resetItem;
+};
 
 const getExtension = (item = {}) =>
   item.extension || getFileExtensionFromUri(item.file_name || item.local_uri || "", "");
@@ -323,30 +352,9 @@ const filterQueueItemsByMediaTypes = (items, mediaTypes) => {
 };
 
 const uploadUnknownSizeFile = async ({ uploadId, item, token, signal, onProgress }) => {
-  const formData = new FormData();
-  formData.append("file", {
-    uri: item.local_uri,
-    name: item.file_name,
-    type: item.content_type || "application/octet-stream",
-  });
-  formData.append("file_size_unknown", "true");
-
-  const response = await apiRequest(ENDPOINTS.backup.upload(uploadId), {
-    method: "PUT",
-    token,
-    body: formData,
-    signal,
-  });
-
-  const bytesReceived = getBytesReceived(response);
-  onProgress?.({
-    phase: "uploading",
-    bytesReceived,
-    totalBytes: null,
-    progress: null,
-  });
-
-  return bytesReceived;
+  throw new Error(
+    "Backup upload of unknown size is not supported by the current backend contract. Ensure file_size is known before uploading."
+  );
 };
 
 const runWithConcurrency = async (items, limit, worker) => {
@@ -458,7 +466,7 @@ export const backupService = {
       let uploadId = current.upload_id;
       let bytesReceived = Number(current.bytes_received || 0);
 
-      if (!uploadId) {
+      const initOrResume = async () => {
         const initResponse = await initBackupUpload(current, sha256Hash, token);
         logger.backup("BACKUP_UPLOAD_INIT_RESPONSE", getBackupLogContext(current, {
           sha256: sha256Hash,
@@ -481,43 +489,70 @@ export const backupService = {
             responseBody: initResponse,
             statusCode: 201,
           }));
-          return completedDuplicate;
+          return { current: completedDuplicate, bytesReceived: Number(completedDuplicate.bytes_received || 0), uploadId: null, alreadyComplete: true };
         }
 
-        uploadId = getUploadId(initResponse);
-        bytesReceived = getBytesReceived(initResponse);
+        const nextUploadId = getUploadId(initResponse);
+        const nextBytesReceived = getBytesReceived(initResponse);
 
-        if (!uploadId) {
+        if (!nextUploadId) {
           throw new Error("The backup server did not return an upload id.");
         }
 
-        current = await backupQueueStore.update(current.id, {
-          upload_id: uploadId,
-          bytes_received: bytesReceived,
+        const updatedItem = await backupQueueStore.update(current.id, {
+          upload_id: nextUploadId,
+          bytes_received: nextBytesReceived,
+          status: BACKUP_QUEUE_STATUS.UPLOADING,
         });
+        return { current: updatedItem, bytesReceived: Number(nextBytesReceived || 0), uploadId: nextUploadId, alreadyComplete: false };
+      };
+
+      if (!uploadId) {
+        const initResult = await initOrResume();
+        if (initResult.alreadyComplete) {
+          return initResult.current;
+        }
+        current = initResult.current;
+        uploadId = initResult.uploadId;
+        bytesReceived = initResult.bytesReceived;
       } else {
-        const statusContext = getBackupLogContext(current, {
-          uploadId,
-          httpMethod: "GET",
-          endpoint: ENDPOINTS.backup.status(uploadId),
-        });
-        logger.backup("BACKUP_UPLOAD_STATUS_REQUEST", statusContext);
-        const statusResponse = await apiRequest(ENDPOINTS.backup.status(uploadId), {
-          token,
-          backupLogContext: statusContext,
-        });
-        logger.backup("BACKUP_UPLOAD_STATUS_RESPONSE", {
-          ...statusContext,
-          responseBody: statusResponse,
-          statusCode: 200,
-        });
-        bytesReceived = getBytesReceived(statusResponse);
-        current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
+        try {
+          const statusContext = getBackupLogContext(current, {
+            uploadId,
+            httpMethod: "GET",
+            endpoint: ENDPOINTS.backup.status(uploadId),
+          });
+          logger.backup("BACKUP_UPLOAD_STATUS_REQUEST", statusContext);
+          const statusResponse = await apiRequest(ENDPOINTS.backup.status(uploadId), {
+            token,
+            backupLogContext: statusContext,
+          });
+          logger.backup("BACKUP_UPLOAD_STATUS_RESPONSE", {
+            ...statusContext,
+            responseBody: statusResponse,
+            statusCode: 200,
+          });
+          bytesReceived = getBytesReceived(statusResponse);
+          current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived, status: BACKUP_QUEUE_STATUS.UPLOADING });
+        } catch (error) {
+          if (isStaleUploadSessionError(error)) {
+            current = await resetStaleUploadSession(current);
+            const initResult = await initOrResume();
+            if (initResult.alreadyComplete) {
+              return initResult.current;
+            }
+            current = initResult.current;
+            uploadId = initResult.uploadId;
+            bytesReceived = initResult.bytesReceived;
+          } else {
+            throw error;
+          }
+        }
       }
 
       const fileSize = Number(current.file_size || 0);
 
-      if (fileSize > 0 && bytesReceived < fileSize) {
+      const uploadChunks = async () => {
         const uploader = new ChunkUploader({ chunkSize: DEFAULT_CHUNK_SIZE });
         const uploadResult = await uploader.uploadKnownSize({
           item: current,
@@ -529,6 +564,26 @@ export const backupService = {
         });
         bytesReceived = uploadResult.bytesReceived;
         current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
+      };
+
+      if (fileSize > 0 && bytesReceived < fileSize) {
+        try {
+          await uploadChunks();
+        } catch (error) {
+          if (isStaleUploadSessionError(error)) {
+            current = await resetStaleUploadSession(current);
+            const initResult = await initOrResume();
+            if (initResult.alreadyComplete) {
+              return initResult.current;
+            }
+            current = initResult.current;
+            uploadId = initResult.uploadId;
+            bytesReceived = initResult.bytesReceived;
+            await uploadChunks();
+          } else {
+            throw error;
+          }
+        }
       }
 
       await throwIfStopped(options);
@@ -536,25 +591,44 @@ export const backupService = {
       const completeContext = getBackupLogContext(current, {
         uploadId,
         httpMethod: "POST",
-        endpoint: ENDPOINTS.backup.complete(uploadId)
+        endpoint: ENDPOINTS.backup.complete(uploadId),
       });
-      const completeBody = {
-        upload_id: uploadId,
-        final_checksum: sha256Hash || null,
-        backendComputesChecksum: true,
+
+      const completeRequest = async () => {
+        logger.backup("BACKUP_UPLOAD_COMPLETE_REQUEST", completeContext);
+        const completeResponse = await apiRequest(ENDPOINTS.backup.complete(uploadId), {
+          method: "POST",
+          token,
+          backupLogContext: completeContext,
+        });
+        logger.backup("BACKUP_UPLOAD_COMPLETE_RESPONSE", {
+          ...completeContext,
+          responseBody: completeResponse,
+          statusCode: 200,
+        });
+        return completeResponse;
       };
-      logger.backup("BACKUP_UPLOAD_COMPLETE_REQUEST", completeContext);
-      const completeResponse = await apiRequest(ENDPOINTS.backup.complete(uploadId), {
-        method: "POST",
-        token,
-        body: completeBody,
-        backupLogContext: completeContext,
-      });
-      logger.backup("BACKUP_UPLOAD_COMPLETE_RESPONSE", {
-        ...completeContext,
-        responseBody: completeResponse,
-        statusCode: 200,
-      });
+
+      let completeResponse;
+      try {
+        completeResponse = await completeRequest();
+      } catch (error) {
+        if (isStaleUploadSessionError(error)) {
+          current = await resetStaleUploadSession(current);
+          const initResult = await initOrResume();
+          if (initResult.alreadyComplete) {
+            return initResult.current;
+          }
+          current = initResult.current;
+          uploadId = initResult.uploadId;
+          bytesReceived = initResult.bytesReceived;
+          await uploadChunks();
+          completeResponse = await completeRequest();
+        } else {
+          throw error;
+        }
+      }
+
       const completeStatus = completeResponse?.status || completeResponse?.state || "COMPLETE";
 
       if (String(completeStatus).toUpperCase() !== "COMPLETE") {
@@ -575,6 +649,13 @@ export const backupService = {
           thumbnailEndpoint: completedItem?.id ? ENDPOINTS.backup.file(completedItem.id) : null,
         },
       }));
+      try {
+        mediaService.clearCache();
+      } catch (err) {
+        logger.backupError("BACKUP_CLEAR_MEDIA_CACHE_FAILED", getBackupLogContext(completedItem, {
+          responseBody: err?.message || String(err),
+        }));
+      }
       await cleanupReadableBackupFile(current);
       return completedItem;
     } catch (error) {

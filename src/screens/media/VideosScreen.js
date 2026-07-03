@@ -110,8 +110,9 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
     selectedChildId,
     canManageMedia,
     isChildAccount,
-    loadChildMedia,
     moveMediaToRecycleBin,
+    syncState,
+    requestGlobalRefresh,
   } = useProfile();
 
   const { theme } = useTheme();
@@ -183,11 +184,11 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
   const onRefresh = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      await loadChildMedia(isChildAccount ? selectedChildId : null);
+      await requestGlobalRefresh({ reason: "manual_refresh" });
     } finally {
       setIsRefreshing(false);
     }
-  }, [isChildAccount, loadChildMedia, selectedChildId]);
+  }, [requestGlobalRefresh]);
 
   useEffect(() => {
     const task = InteractionManager.runAfterInteractions(() => {
@@ -197,7 +198,7 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
   }, []);
 
   const videos = useMemo(() => {
-    const items = Array.isArray(mediaItems) ? mediaItems : [];
+    const items = Array.isArray(syncState?.media?.videos) ? syncState.media.videos : Array.isArray(mediaItems) ? mediaItems : [];
     const scoped = (sceneReady ? items : [])
       .filter(
         (item) => {
@@ -217,7 +218,7 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
       endDate: endDate ? getEndOfDay(endDate) : null,
       reversed: isDateReversed,
     });
-  }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed]);
+  }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed, syncState]);
 
   const groupedVideos = useMemo(() => {
     const groups = {};
@@ -441,9 +442,9 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
         data={groupedVideos}
         keyExtractor={getVideoSectionKey}
         contentContainerStyle={styles.listContent}
-        initialNumToRender={5}
-        maxToRenderPerBatch={6}
-        windowSize={7}
+        initialNumToRender={3}
+        maxToRenderPerBatch={3}
+        windowSize={5}
         estimatedItemSize={260}
         refreshControl={
           <RefreshControl

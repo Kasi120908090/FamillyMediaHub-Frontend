@@ -47,7 +47,14 @@ const appendOptionalUploadFields = (target, payload) => {
   appendUploadField(target, "device_id", payload.device_id);
   appendUploadField(target, "subfolder", payload.subfolder);
   appendUploadField(target, "category", normalizeUploadCategory(payload.category, payload.file?.type));
-  appendUploadField(target, "duration", payload.file?.duration);
+  appendUploadField(target, "duration", payload.duration ?? payload.file?.duration);
+};
+
+const appendOptionalChunkedUploadFields = (target, payload) => {
+  appendUploadField(target, "child_id", payload.child_id);
+  appendUploadField(target, "device_id", payload.device_id);
+  appendUploadField(target, "subfolder", payload.subfolder);
+  appendUploadField(target, "duration", payload.duration ?? payload.file?.duration);
 };
 
 const getUploadId = (response) =>
@@ -203,27 +210,46 @@ const uploadChunkedVideo = async (payload, token, options = {}) => {
   });
 
   const preparingStartedAt = Date.now();
-  const initResponse = await runFirstUploadRequestWithRetry(
-    () =>
-      apiRequest(ENDPOINTS.media.initUpload, {
-        method: "POST",
-        token,
-        body: initBody,
-        signal: options.signal,
-      }),
-    options,
-    {
-      mode: "chunked",
-      phase: "creating_session",
-      progress: 0,
-      uploadedChunks: 0,
-      totalChunks: initBody.total_chunks,
-      uploadedBytes: 0,
-      totalBytes: fileSize,
-    }
-  );
+  let uploadId = payload.upload_id || null;
+  let initResponse = null;
 
-  const uploadId = getUploadId(initResponse);
+  if (uploadId) {
+    try {
+      initResponse = await getChunkUploadStatus(uploadId, token, options.signal);
+    } catch (error) {
+      if (error?.status !== 404) {
+        throw error;
+      }
+      initResponse = null;
+    }
+  }
+
+  if (!initResponse) {
+    initResponse = await runFirstUploadRequestWithRetry(
+      () =>
+        apiRequest(ENDPOINTS.media.initUpload, {
+          method: "POST",
+          token,
+          body: initBody,
+          signal: options.signal,
+          headers: {
+            "Content-Type": "application/json",
+          },
+        }),
+      options,
+      {
+        mode: "chunked",
+        phase: "creating_session",
+        progress: 0,
+        uploadedChunks: 0,
+        totalChunks: initBody.total_chunks,
+        uploadedBytes: 0,
+        totalBytes: fileSize,
+      }
+    );
+  }
+
+  uploadId = uploadId || getUploadId(initResponse);
 
   if (!uploadId) {
     throw new Error("The server did not return an upload id for this video.");
@@ -538,10 +564,6 @@ export const VideoUploadService = {
     });
 
     const formData = new FormData();
-
-    if (normalizedPayload.upload_id) {
-      formData.append("upload_id", String(normalizedPayload.upload_id));
-    }
 
     appendOptionalUploadFields(formData, normalizedPayload);
 

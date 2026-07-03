@@ -182,7 +182,8 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     authToken,
     currentUser,
     moveMediaToRecycleBin,
-    loadChildMedia,
+    syncState,
+    requestGlobalRefresh,
   } = useProfile();
 
   const { theme } = useTheme();
@@ -259,11 +260,11 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   const onRefresh = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      await loadChildMedia(isChildAccount ? selectedChildId : null);
+      await requestGlobalRefresh({ reason: "manual_refresh" });
     } finally {
       setIsRefreshing(false);
     }
-  }, [isChildAccount, loadChildMedia, selectedChildId]);
+  }, [requestGlobalRefresh]);
 
   useEffect(() => {
     const task = InteractionManager.runAfterInteractions(() => {
@@ -278,7 +279,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   );
 
   const files = useMemo(() => {
-    const items = Array.isArray(mediaItems) ? mediaItems : [];
+    const items = Array.isArray(syncState?.media?.files) ? syncState.media.files : Array.isArray(mediaItems) ? mediaItems : [];
     const scoped = (sceneReady ? items : [])
       .filter(
         (item) => {
@@ -298,7 +299,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
       endDate: endDate ? getEndOfDay(endDate) : null,
       reversed: isDateReversed,
     });
-  }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed]);
+  }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed, syncState]);
 
   const hasActiveFilters = Boolean(startDate || endDate || isDateReversed);
 
@@ -518,6 +519,9 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         columnWrapperStyle={isGridView ? styles.gridRow : null}
         contentContainerStyle={styles.listContent}
         estimatedItemSize={160}
+        initialNumToRender={3}
+        maxToRenderPerBatch={3}
+        windowSize={5}
         removeClippedSubviews
         refreshControl={
           <RefreshControl

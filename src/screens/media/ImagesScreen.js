@@ -28,11 +28,11 @@ import {
 } from "../../components/media/MediaDesign";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
-import { resolveMediaUri } from "../../services/api";
-import { getMediaSource } from "../../utils/media";
+import { getImageThumbnailSource } from "../../utils/media";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
 import { galleryService } from "../../services/gallery";
+import { resolveMediaUri } from "../../services/api";
 
 const getItemFileName = (item) =>
   String(item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || "");
@@ -86,7 +86,10 @@ const formatImageDate = (dateString) => {
   });
 };
 
-const getImageUri = (item) => item?.previewUri || resolveMediaUri(item?.file_path);
+const getImageUri = (item) => {
+  const resolvedPath = item?.file_path || item?.path || item?.uri || item?.local_uri || item?.localUri || item?.previewUri;
+  return resolvedPath ? resolveMediaUri(resolvedPath) : null;
+};
 
 const getMediaChildId = (item) =>
   item?.child_id ??
@@ -119,6 +122,8 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
     isChildAccount,
     authToken,
     moveMediaToRecycleBin,
+    syncState,
+    requestGlobalRefresh,
   } = useProfile();
   const renderCounter = useRef(0);
   renderCounter.current += 1;
@@ -167,21 +172,19 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
     ]);
   }, [images, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
 
-  const { loadChildMedia } = useProfile();
-
   const getAuthenticatedImageSource = useCallback(
-    (item) => getMediaSource(item, authToken, getImageUri(item)),
+    (item) => getImageThumbnailSource(item, authToken),
     [authToken]
   );
 
   const onRefresh = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      await loadChildMedia(isChildAccount ? selectedChildId : null);
+      await requestGlobalRefresh({ reason: "manual_refresh" });
     } finally {
       setIsRefreshing(false);
     }
-  }, [isChildAccount, loadChildMedia, selectedChildId]);
+  }, [requestGlobalRefresh]);
 
   useEffect(() => {
     setSceneReady(false);
@@ -193,7 +196,7 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
   }, []);
 
   const images = useMemo(() => {
-    const scoped = (sceneReady ? mediaItems : [])
+    const scoped = (sceneReady ? (Array.isArray(syncState?.media?.images) ? syncState.media.images : mediaItems) : [])
       .filter(
         (item) => {
           if (!item) return false;
@@ -213,7 +216,7 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
       endDate: endDate ? getEndOfDay(endDate) : null,
       reversed: isDateReversed,
     });
-  }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed]);
+  }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed, syncState]);
 
   const groupedImages = useMemo(() => {
     const groups = {};
@@ -392,9 +395,9 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
         keyExtractor={getImageSectionKey}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.content}
-        initialNumToRender={4}
-        maxToRenderPerBatch={5}
-        windowSize={7}
+        initialNumToRender={3}
+        maxToRenderPerBatch={3}
+        windowSize={5}
         estimatedItemSize={240}
         refreshControl={
           <RefreshControl

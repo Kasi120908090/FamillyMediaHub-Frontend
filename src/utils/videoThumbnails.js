@@ -1,4 +1,4 @@
-﻿import * as VideoThumbnails from "expo-video-thumbnails";
+import * as VideoThumbnails from "expo-video-thumbnails";
 import * as FileSystem from "expo-file-system/legacy";
 import { getMediaUri, getVideoThumbnailUri, getVideoStreamUri, isBackupMedia } from "./media";
 

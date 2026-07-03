@@ -102,6 +102,22 @@ export const getMediaSource = (item, token, uriOverride) => {
   return source;
 };
 
+export const getImageThumbnailSource = (item, token) => {
+  const uri = getMediaUri(item);
+  if (!uri) {
+    return null;
+  }
+
+  const source = { uri };
+  if (mediaRequiresAuth(item) && token) {
+    source.headers = {
+      Authorization: `Bearer ${token}`,
+    };
+  }
+
+  return source;
+};
+
 export const prefetchMedia = (items, token) => {
   const uris = items
     .map(item => {

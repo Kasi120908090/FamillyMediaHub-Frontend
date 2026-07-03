@@ -20,12 +20,19 @@ const isLocalProgressKey = (value) => {
 
 const getRemoteProgressKey = (itemOrKey) => {
   const mediaId = getMediaItemId(itemOrKey);
-  if (mediaId) {
+  if (mediaId !== undefined && mediaId !== null && String(mediaId).trim() !== "") {
     return String(mediaId);
   }
 
-  const videoKey = getVideoProgressVideoKey(itemOrKey);
-  return videoKey && !isLocalProgressKey(videoKey) ? String(videoKey) : null;
+  if (typeof itemOrKey === "number") {
+    return String(itemOrKey);
+  }
+
+  if (typeof itemOrKey === "string" && /^\d+$/.test(itemOrKey.trim())) {
+    return itemOrKey.trim();
+  }
+
+  return null;
 };
 
 export const getVideoProgressOwnerKey = (user) => {

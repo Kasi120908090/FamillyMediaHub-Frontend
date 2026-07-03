@@ -8,6 +8,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
+    "postinstall": "patch-package",
     "lint": "expo lint"
   },
   "dependencies": {
@@ -56,6 +57,8 @@
   "devDependencies": {
     "babel-preset-expo": "^54.0.11",
     "eslint": "^9.0.0",
-    "eslint-config-expo": "~10.0.0"
+    "eslint-config-expo": "~10.0.0",
+    "expo-module-scripts": "^5.0.8",
+    "patch-package": "^8.0.1"
   }
 }

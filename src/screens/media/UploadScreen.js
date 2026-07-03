@@ -966,15 +966,13 @@ export default function UploadScreen({ navigation, route }) {
         }
 
         // Requirement 2 & 5: Construct payload matching backend API contract.
-        // We include 'media_type' and 'file' field names as per backend requirements.
+        // We include only the backend-accepted fields.
         const targetChildId = selectedUploadChildId || (isParentAccount ? null : loggedInChildId);
 
         const payload = {
-          upload_id: uploadId,
           // Use the state-managed child ID to ensure explicit selections are respected.
           child_id: targetChildId ? Number(targetChildId) : null,
           device_id: isParentAccount && selectedDeviceId ? selectedDeviceId : null,
-          media_type: effectiveCategory,
           category: effectiveCategory,
           file: resolvedFile,           // Hint: Field name must be 'file'
         };

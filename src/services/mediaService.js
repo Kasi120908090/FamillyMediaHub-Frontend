@@ -159,6 +159,8 @@ export const mediaService = {
     return response;
   },
 
+  clearCache: clearMediaListCache,
+
   cancelUpload: (uploadId, token, options = {}) =>
     apiRequest(
       options.chunked

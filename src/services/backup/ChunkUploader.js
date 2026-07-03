@@ -157,47 +157,8 @@ export class ChunkUploader {
   }
 
   async uploadUnknownSize({ item, uploadId, token, signal, onProgress }) {
-    logger.warn("Uploading with unknown size; backend will determine stream length", {
-      id: item.id,
-      name: item.file_name,
-    });
-
-    const formData = new FormData();
-    formData.append("file", {
-      uri: item.local_uri,
-      name: item.file_name,
-      type: item.content_type || "application/octet-stream",
-    });
-    formData.append("file_size_unknown", "true");
-
-    const backupLogContext = getUploadContext(item, uploadId, {
-      httpMethod: "PUT",
-      endpoint: ENDPOINTS.backup.upload(uploadId),
-      requestBody: {
-        file_size_unknown: true,
-        authorizationPresent: Boolean(token),
-      },
-    });
-
-    logger.backup("BACKUP_CHUNK_UPLOAD_START", backupLogContext);
-
-    const response = await apiRequest(ENDPOINTS.backup.upload(uploadId), {
-      method: "PUT",
-      token,
-      body: formData,
-      signal,
-      backupLogContext,
-    });
-
-    const bytesReceived = getBytesReceived(response);
-    onProgress?.({
-      phase: "uploading",
-      bytesReceived,
-      totalBytes: null,
-      progress: null,
-      uploadSpeedBps: 0,
-    });
-
-    return { bytesReceived };
+    throw new Error(
+      "Backup upload of unknown size is not supported by the current backend contract. Ensure file_size is known before uploading."
+    );
   }
 }
